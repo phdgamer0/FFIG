@@ -2,8 +2,10 @@
 build/
 bin/
 obj/
+.cache/
 ffig_core
 *.o
+*.out
 *.obj
 *.so
 *.dll
@@ -24,6 +26,7 @@ yarn.lock
 .env.local
 *.log
 *.crash
+*.data
 
 # OS & Editor Files
 .vscode/
