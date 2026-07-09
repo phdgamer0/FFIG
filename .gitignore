@@ -34,4 +34,7 @@ compile_commands.json
 
 # Fuzzing Wordlists / Local Test Data
 # (Uncomment the line below if you want to ignore all .txt dictionaries)
-# *.txt
+*.txt
+*.py
+*.txt
+!CMakeLists.txt
