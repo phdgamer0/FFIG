@@ -12,13 +12,16 @@ ffig_core
 *.a
 *.dylib
 
+# Rust & Tauri Artifacts
+**/src-tauri/target/
+**/src-tauri/gen/
+
 # Node.js & Electron (For the GUI)
 node_modules/
 dist/
 out/
 npm-debug.log
 yarn-error.log
-package-lock.json
 yarn.lock
 
 # Environment & Logs
