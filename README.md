@@ -1,8 +1,8 @@
+
 # FFIG (Fast Fuzzing Interface & Graph)
 
 <div align="center">
-    <img width="511" height="511" alt="Gemini_Generated_Image_2vbkns2vbkns2vbk" 
-         src="https://github.com/user-attachments/assets/c4decbd1-bbe0-4da1-9388-3dd2da0c3c9e" />
+    <img width="50%" height="50%" alt="cute-cartoon-fig-kawaii-fruits-vector-illustrations_1185634-4608" src="https://github.com/user-attachments/assets/75d0d8da-c894-4338-8d91-7c7104e5e331" />
 </div>
 
 > **A high-performance web fuzzing engine with a modern graphical interface.**
