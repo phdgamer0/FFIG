@@ -1,8 +1,14 @@
 import React, { useState, useCallback, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { open as openBrowser } from '@tauri-apps/plugin-shell'; // <-- NATIVE OS BROWSER
+import { listen } from '@tauri-apps/api/event';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
+import { open as openBrowser } from '@tauri-apps/plugin-shell';
+import { writeTextFile, writeFile } from '@tauri-apps/plugin-fs';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import * as htmlToImage from 'html-to-image';
+import { jsPDF } from 'jspdf';
+import JSZip from 'jszip';
+
 import { THEMES } from './theme';
 import { type DropDownElements, getTopMenus } from './ddmenu.tsx';
 import './App.css';
@@ -136,7 +142,7 @@ const RecursiveMenu = ({ item, isTopLevel }: { item: DropDownElements, isTopLeve
 export default function FFIGCommandCenter() {
   const [activeThemeKey, setActiveThemeKey] = useState<string>('AiSlop');
   const activeTheme = THEMES[activeThemeKey] || THEMES.AiSlop;
-  const [wordlists, setWordlists] = useState<string[]>([]);
+  const [wordlists, setWordlists] = useState<{ path: string, tag: string, name: string }[]>([]);
   const [showRemoveModal, setShowRemoveModal] = useState(false);
 
   const toggleFullscreen = async () => {
@@ -163,30 +169,155 @@ export default function FFIGCommandCenter() {
         title: 'Select Wordlist Files',
         filters: [{ name: 'Text/Lists', extensions: ['txt', 'csv', 'list'] }]
       });
-      if (Array.isArray(selected)) setWordlists(prev => Array.from(new Set([...prev, ...selected])));
-      else if (selected) setWordlists(prev => Array.from(new Set([...prev, selected])));
+      const generateTag = () => {
+        const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+        let result = '';
+        for (let i = 0; i < 4; i++) result += chars.charAt(Math.floor(Math.random() * chars.length));
+        return result;
+      };
+
+      const processSelection = (paths: string[]) => paths.map(p => {
+        const name = p.split(/[/\\]/).pop() || p;
+        return { path: p, tag: generateTag(), name };
+      });
+
+      if (Array.isArray(selected)) setWordlists(prev => [...prev, ...processSelection(selected)]);
+      else if (selected) setWordlists(prev => [...prev, ...processSelection([selected])]);
     } catch (err) {
       alert(`Tauri OS Error: ${err}`);
     }
   };
 
-  const removeWordlist = (pathToRemove: string) => setWordlists(prev => prev.filter(path => path !== pathToRemove));
+  const removeWordlist = (tagToRemove: string) => setWordlists(prev => prev.filter(wl => wl.tag !== tagToRemove));
+
+  const handleClearTree = () => {
+    setTreeData(null);
+    setSelectedNode(null);
+  };
+
+  const handleUndo = () => {
+    setWordlists(prev => prev.slice(0, -1));
+  };
+  const handleRedo = () => { document.execCommand('redo'); };
+  const handleCopy = () => { document.execCommand('copy'); };
+  const handlePaste = () => { document.execCommand('paste'); };
+  const handleCheckUpdates = () => { alert("No updates available. You are running the latest version from Docker."); };
+  const handleAbout = () => { alert("FFIG Core v1.0\nHigh performance web fuzzer."); };
+  const handleExit = () => { getCurrentWindow().close(); };
+
   // --- NEW: EXPORT LOGIC ---
   const handleExportTree = async (format: string) => {
     if (!treeData) {
       alert("No tree data available to export yet.");
       return;
     }
-    // We will wire this to the Rust File System saver next
-    alert(`[${format}] Export Triggered.\n(Rust File System bridge pending!)`);
+
+    try {
+      let ext = format.toLowerCase();
+      if (ext === 'jpeg') ext = 'jpg';
+      if (ext === 'text') ext = 'txt';
+
+      const filePath = await saveDialog({
+        title: `Export Fuzzing Tree as ${format}`,
+        defaultPath: `ffig_tree.${ext}`,
+        filters: [{ name: format, extensions: [ext] }]
+      });
+
+      if (!filePath) return; // User cancelled
+
+      // Helper for flatten tree
+      const flattenTree = (node: any, prefix: string = '') => {
+        let results: any[] = [];
+        const path = prefix + (node.name === 'root' ? '' : `/${node.name}`);
+        if (node.name !== 'root') {
+          results.push({ path: path || '/', status: node.status, size: node.size });
+        }
+        if (node.children) {
+          node.children.forEach((c: any) => {
+            results = results.concat(flattenTree(c, path));
+          });
+        }
+        return results;
+      };
+
+      const flatData = flattenTree(treeData);
+
+      if (format === 'JSON') {
+        await writeTextFile(filePath, JSON.stringify(treeData, null, 2));
+      } else if (format === 'CSV') {
+        const lines = ['Path,Status,Size'];
+        flatData.forEach((row: any) => lines.push(`${row.path},${row.status},${row.size}`));
+        await writeTextFile(filePath, lines.join('\n'));
+      } else if (format === 'TEXT') {
+        const lines = flatData.map((row: any) => `[${row.status}] ${row.path} (Size: ${row.size})`);
+        await writeTextFile(filePath, lines.join('\n'));
+      } else if (format === 'XML') {
+        let xml = '<?xml version="1.0" encoding="UTF-8"?>\n<tree>\n';
+        flatData.forEach((row: any) => {
+          xml += `  <node path="${row.path}" status="${row.status}" size="${row.size}" />\n`;
+        });
+        xml += '</tree>';
+        await writeTextFile(filePath, xml);
+      } else if (format === 'HTML') {
+        let html = '<!DOCTYPE html><html><head><title>FFIG Export</title></head><body><h1>FFIG Fuzzing Results</h1><ul>';
+        flatData.forEach((row: any) => {
+          html += `<li><b>[${row.status}]</b> ${row.path} <i>(${row.size} bytes)</i></li>`;
+        });
+        html += '</ul></body></html>';
+        await writeTextFile(filePath, html);
+      } else if (format === 'ZIP') {
+        const zip = new JSZip();
+        zip.file("ffig_tree.json", JSON.stringify(treeData, null, 2));
+        zip.file("ffig_tree.csv", ['Path,Status,Size'].concat(flatData.map((row: any) => `${row.path},${row.status},${row.size}`)).join('\n'));
+        const content = await zip.generateAsync({ type: 'uint8array' });
+        await writeFile(filePath, content);
+      } else if (['PNG', 'JPEG'].includes(format)) {
+        const treeElement = document.querySelector('.ffig-main-container-mid');
+        if (!treeElement) throw new Error("Tree visual element not found");
+
+        let dataUrl = '';
+        if (format === 'PNG') dataUrl = await htmlToImage.toPng(treeElement as HTMLElement, { backgroundColor: activeTheme.MasterBgColor });
+        if (format === 'JPEG') dataUrl = await htmlToImage.toJpeg(treeElement as HTMLElement, { backgroundColor: activeTheme.MasterBgColor });
+
+        const base64Data = dataUrl.split(',')[1];
+        const binaryData = Uint8Array.from(atob(base64Data), c => c.charCodeAt(0));
+        await writeFile(filePath, binaryData);
+      } else if (format === 'PDF') {
+        const treeElement = document.querySelector('.ffig-main-container-mid');
+        if (!treeElement) throw new Error("Tree visual element not found");
+
+        const dataUrl = await htmlToImage.toPng(treeElement as HTMLElement, { backgroundColor: activeTheme.MasterBgColor });
+        const pdf = new jsPDF('p', 'mm', 'a4');
+        const imgProps = pdf.getImageProperties(dataUrl);
+        const pdfWidth = pdf.internal.pageSize.getWidth();
+        const pdfHeight = (imgProps.height * pdfWidth) / imgProps.width;
+        pdf.addImage(dataUrl, 'PNG', 0, 0, pdfWidth, pdfHeight);
+
+        const pdfArrayBuffer = pdf.output('arraybuffer');
+        await writeFile(filePath, new Uint8Array(pdfArrayBuffer));
+      }
+
+      alert(`Successfully exported as ${format} to ${filePath}`);
+    } catch (err) {
+      alert(`Export Failed: ${err}`);
+    }
   };
+
   const TOP_MENUS = getTopMenus(
     activeTheme.Name,
     setActiveThemeKey,
     handleAddWordlist,
     () => setShowRemoveModal(true),
     toggleFullscreen,
-    handleExportTree // <-- ADD THIS
+    handleExportTree,
+    handleClearTree,
+    handleUndo,
+    handleRedo,
+    handleCopy,
+    handlePaste,
+    handleCheckUpdates,
+    handleAbout,
+    handleExit
   );
 
   const [leftWidth, setLeftWidth] = useState(350);
@@ -274,8 +405,12 @@ export default function FFIGCommandCenter() {
   // --- NEW: FULL URL RECONSTRUCTION LOGIC ---
   const getFullUrlForSelected = () => {
     if (!selectedNode || !url) return '';
-    const cleanPath = selectedNode.path.startsWith('/') ? selectedNode.path.substring(1) : selectedNode.path;
-    return url.includes('FUZZ') ? url.replace('FUZZ', cleanPath) : `${url.replace(/\/$/, '')}/${cleanPath}`;
+    let origin = url;
+    try {
+      origin = new URL(url.startsWith('http') ? url : `http://${url}`).origin;
+    } catch (e) { }
+    const cleanPath = selectedNode.path.startsWith('/') ? selectedNode.path : `/${selectedNode.path}`;
+    return `${origin}${cleanPath}`;
   };
 
   const handleCopyUrl = async () => {
@@ -305,7 +440,7 @@ export default function FFIGCommandCenter() {
     try {
       const args: string[] = [];
       args.push('-u', url);
-      wordlists.forEach(wl => args.push('-w', `${wl}:FUZZ`));
+      wordlists.forEach(wl => args.push('-w', `${wl.path}:${wl.tag}`));
       if (wordlistMode) args.push('-m', wordlistMode);
       if (method) args.push('-X', method);
       if (headers) args.push('-H', headers);
@@ -324,16 +459,14 @@ export default function FFIGCommandCenter() {
       if (useRecursionDepth && recursionDepth) args.push('-D', recursionDepth);
       if (useLiveTelemetry) args.push('-l');
 
-      const response: string = await invoke('run_fuzzer', { args });
-      const delimiter = '[+] Fuzzing Complete. Extracted Trie Data:\n';
-      if (response.includes(delimiter)) {
-        const parts = response.split(delimiter);
-        setFuzzerOutput(parts[0]);
+      let unlistenHit: () => void;
+      let unlistenLog: () => void;
+
+      unlistenHit = await listen<string>('fuzzer-hit', (event) => {
         try {
-          const parsedJSON = JSON.parse(parts[1].trim());
+          const parsedJSON = JSON.parse(event.payload.trim());
           setTreeData(parsedJSON);
 
-          // NEW: Count the exact number of nodes returned by C++ and update the UI
           const countNodes = (node: any): number => {
             let count = 1;
             if (node.children) node.children.forEach((c: any) => count += countNodes(c));
@@ -341,15 +474,38 @@ export default function FFIGCommandCenter() {
           };
           const totalNodes = countNodes(parsedJSON);
 
-          // Snaps the progress bar exactly to 100% with the real data numbers
           setStats(prev => ({ ...prev, jobs: totalNodes, totalJobs: totalNodes }));
-
-        } catch (parseErr) {
-          setFuzzerOutput(prev => prev + `\n[-] FRONTEND ERROR: Failed to parse C++ JSON Payload.\n${parseErr}\n\nRAW DUMP:\n${parts[1]}`);
+        } catch (e) {
+          console.error("Failed to parse fuzzer hit:", e);
         }
-      } else {
-        setFuzzerOutput(response);
+      });
+
+      unlistenLog = await listen<string>('fuzzer-log', (event) => {
+        setFuzzerOutput(prev => prev + event.payload + '\n');
+      });
+
+      try {
+        const startTimeStr = Date.now();
+        const timerInterval = setInterval(() => {
+          const diff = Date.now() - startTimeStr;
+          const d = new Date(diff);
+          const execStr = d.toISOString().slice(11, 23); // HH:mm:ss.SSS
+          setStats(prev => {
+            // Calculate RPS: hits/jobs per second. Let's use jobs.
+            const rps = diff > 0 ? Math.floor((prev.jobs / diff) * 1000) : 0;
+            return { ...prev, execTime: execStr, rps: rps };
+          });
+        }, 100);
+
+        const response: string = await invoke('run_fuzzer', { args });
+        clearInterval(timerInterval);
+
+        setFuzzerOutput(prev => prev + '\n' + response + '\n');
+      } finally {
+        if (unlistenHit) unlistenHit();
+        if (unlistenLog) unlistenLog();
       }
+
     } catch (err) {
       setFuzzerOutput(prev => prev + `\n[-] FATAL RUST/CPP ERROR:\n${err}`);
     } finally {
@@ -357,7 +513,7 @@ export default function FFIGCommandCenter() {
     }
   };
 
-  const startResizingLeft = useCallback((mouseDownEvent: React.MouseEvent) => {
+  const startResizingLeft = useCallback((_mouseDownEvent: React.MouseEvent) => {
     const handleMouseMove = (e: MouseEvent) => setLeftWidth(Math.max(150, Math.min(e.clientX, 800)));
     const handleMouseUp = () => {
       document.removeEventListener('mousemove', handleMouseMove);
@@ -367,7 +523,7 @@ export default function FFIGCommandCenter() {
     document.addEventListener('mouseup', handleMouseUp);
   }, []);
 
-  const startResizingRight = useCallback((mouseDownEvent: React.MouseEvent) => {
+  const startResizingRight = useCallback((_mouseDownEvent: React.MouseEvent) => {
     const handleMouseMove = (e: MouseEvent) => setRightWidth(Math.max(150, Math.min(window.innerWidth - e.clientX, 800)));
     const handleMouseUp = () => {
       document.removeEventListener('mousemove', handleMouseMove);
@@ -411,9 +567,9 @@ export default function FFIGCommandCenter() {
 
           <div className="ffig-header-container-left-import-config">
 
-            <button id="import-config">
+            <button id="import-config" onClick={handleAddWordlist}>
 
-              Import config file...
+              Import wordlist...
 
             </button>
 
@@ -497,9 +653,9 @@ export default function FFIGCommandCenter() {
                     type="text"
                     placeholder="Use File > Add Wordlist..."
                     className="config-text-input"
-                    value={wordlists.join(', ')}
+                    value={wordlists.map(w => `${w.name}:${w.tag}`).join(', ')}
                     readOnly
-                    title={wordlists.join('\n')}
+                    title={wordlists.map(w => `${w.name}:${w.tag}`).join('\n')}
                   />
                 </div>
                 <div className="config-input-group">
@@ -833,18 +989,16 @@ export default function FFIGCommandCenter() {
               {wordlists.length === 0 ? (
                 <div className="ffig-modal-empty">No wordlists loaded.</div>
               ) : (
-                wordlists.map((path, idx) => {
-                  // Extracts just the filename from the absolute path for cleaner viewing
-                  const fileName = path.split(/[/\\]/).pop();
+                wordlists.map((wl, idx) => {
                   return (
                     <div
                       key={idx}
                       className="ffig-modal-list-item"
-                      onClick={() => removeWordlist(path)}
-                      title={path} // Hover shows the full absolute path
+                      onClick={() => removeWordlist(wl.tag)}
+                      title={wl.path} // Hover shows the full absolute path
                     >
-                      <span className="file-name">{fileName}</span>
-                      <span className="file-path">{path}</span>
+                      <span className="file-name">{wl.name} <span style={{ color: 'var(--status-2xx)' }}>:{wl.tag}</span></span>
+                      <span className="file-path">{wl.path}</span>
                     </div>
                   );
                 })

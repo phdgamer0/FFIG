@@ -1,0 +1,17 @@
+Test ID,Tool,Protocol,Mode,Time (s),RAM (MB),Context Switches,Instructions
+1,ffig_core (No Filter),HTTP,Flat,49.1635475158691,329.9375,0,0
+2,ffig_core (Auto Filter),HTTP,Flat,49.9096474647522,329.27734375,0,0
+3,ffuf,HTTP,Flat,54.9976522922516,105.4609375,0,0
+4,feroxbuster,HTTP,Flat,53.6419515609741,128.6953125,0,0
+5,ffig_core (Recursive),HTTP,Recursive,49.0603315830231,329.12890625,0,0
+6,ffig_core (Recursive No Filter),HTTP,Recursive,50.8840973377228,329.5390625,0,0
+7,ffuf (Recursive),HTTP,Recursive,55.1049976348877,105.4921875,0,0
+8,feroxbuster (Recursive),HTTP,Recursive,52.1534922122955,128.0859375,0,0
+9,ffig_core (No Filter),HTTPS,Flat,68.9866466522217,330.0546875,0,0
+10,ffig_core (Auto Filter),HTTPS,Flat,68.8238010406494,329.9296875,0,0
+11,ffuf,HTTPS,Flat,76.2761716842651,106.2890625,0,0
+12,feroxbuster,HTTPS,Flat,74.6692893505096,130.046875,0,0
+13,ffig_core (Recursive),HTTPS,Recursive,69.9081616401672,330.0234375,0,0
+14,ffig_core (Recursive No Filter),HTTPS,Recursive,71.1915712356567,330.0078125,0,0
+15,ffuf (Recursive),HTTPS,Recursive,76.0484640598297,106.203125,0,0
+16,feroxbuster (Recursive),HTTPS,Recursive,74.6645755767822,131.62890625,0,0

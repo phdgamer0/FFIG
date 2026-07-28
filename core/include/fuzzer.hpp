@@ -17,6 +17,7 @@
 #include <openssl/evp.h>
 #include <boost/asio.hpp>
 #include <boost/bind/bind.hpp>
+#include <boost/asio/ssl.hpp>
 
 #include "trie.hpp"
 #include "picohttpparser.h"
@@ -90,6 +91,9 @@ struct Config {
    public:
    bool auto_filter = true;
 
+   public:
+   bool is_https = false;
+
 };
 
 class Fuzzer {
@@ -110,10 +114,13 @@ class Fuzzer {
    using RequestPayload = std::vector<JobItem>;
 
    private:
-   class FuzzSession;
+   template <typename Stream> class FuzzSessionImpl;
 
    private:
    Config config_;
+
+   private:
+   std::shared_ptr<boost::asio::ssl::context> ssl_ctx_;
 
    private:
    std::unordered_set<int> m_codes;
@@ -279,5 +286,14 @@ class Fuzzer {
    *@returns "void"
    */
    void build_clusterbomb(size_t index, RequestPayload& current, const std::vector<std::string>& keywords, std::unordered_map<std::string, std::vector<std::string>>& raws, std::unordered_map<std::string, std::vector<std::string>>& muts);
+
+   private:
+   /*
+   *@brief "Synchronously filters junk responses and directory listings."
+   *@params "base_dir (const string&), skip_directory (bool&)"
+   *@paragraph "Issues a synchronous baseline request for a directory to establish auto-filtering variables before fuzzing begins."
+   *@returns "void"
+   */
+   void run_auto_filter_sync(const std::string& base_dir, bool& skip_directory);
 
 };

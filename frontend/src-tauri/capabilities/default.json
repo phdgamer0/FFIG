@@ -10,6 +10,10 @@
     "dialog:default",
     "core:window:default",
     "core:window:allow-set-fullscreen",
-    "core:window:allow-is-fullscreen"
+    "core:window:allow-is-fullscreen",
+    "fs:default",
+    "fs:allow-write-text-file",
+    "fs:write-all",
+    "shell:allow-open"
   ]
 }

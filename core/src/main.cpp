@@ -56,11 +56,12 @@ WordlistInfo parse_wordlist_arg(const std::string& arg) {
 }
 
 // Updated URI parser to extract Host, Port, and Path Template
-void extract_uri_parts(const std::string& url, std::string& host, std::string& port, std::string& path) {
+void extract_uri_parts(const std::string& url, std::string& host, std::string& port, std::string& path, bool& is_https) {
    std::string u = url;
    port = "80"; 
+   is_https = false;
    if (u.find("http://") == 0) u = u.substr(7);
-   else if (u.find("https://") == 0) { u = u.substr(8); port = "443"; }
+   else if (u.find("https://") == 0) { u = u.substr(8); port = "443"; is_https = true; }
    
    size_t slash = u.find('/');
    if (slash != std::string::npos) {
@@ -141,7 +142,7 @@ int main(int argc, char* argv[]) {
    }
 
    std::string host, port, path_template;
-   extract_uri_parts(config.url, host, port, path_template);
+   extract_uri_parts(config.url, host, port, path_template, config.is_https);
 
    try {
       // Now passing the full config struct and the extracted path template

@@ -13,10 +13,18 @@ export interface DropDownElements {
 export const getTopMenus = (
   activeThemeName: string,
   setTheme: (themeKey: string) => void,
-  onAddWordlist: Function,     // <-- NEW
-  onRemoveWordlist: Function,   // <-- NEW
+  onAddWordlist: Function,
+  onRemoveWordlist: Function,
   onToggleFullscreen: Function,
-  onExportTree: (format: string) => void
+  onExportTree: (format: string) => void,
+  onClearTree: Function,
+  onUndo: Function,
+  onRedo: Function,
+  onCopy: Function,
+  onPaste: Function,
+  onCheckUpdates: Function,
+  onAbout: Function,
+  onExit: Function
 ): DropDownElements[] => [
     {
       name: "File",
@@ -32,20 +40,25 @@ export const getTopMenus = (
         {
           name: "Export Tree As...",
           // Dynamically map all formats to the click handler
-          elements: ["JSON", "CSV", "TEXT", "PNG", "WEBP", "JPEG", "XML", "PDF", "HTML", "ZIP"].map(fmt => ({
+          elements: ["JSON", "CSV", "TEXT", "PNG", "JPEG", "XML", "PDF", "HTML", "ZIP"].map(fmt => ({
             name: fmt,
             Functions: { OnClickFunction: () => onExportTree(fmt) }
           }))
         },
-        { name: "Exit (Alt + F4)" }
+        { 
+          name: "Exit (Alt + F4)",
+          Functions: { OnClickFunction: onExit }
+        }
       ]
     },
     {
       name: "Edit",
       elements: [
-        { name: "Undo (Ctrl+Z)" }, { name: "Redo (Ctrl+Y)" },
-        { name: "Copy (Ctrl+C)" }, { name: "Paste (Ctrl+V)" },
-        { name: "Clear Fuzzing Tree" }
+        { name: "Undo (Ctrl+Z)", Functions: { OnClickFunction: onUndo } }, 
+        { name: "Redo (Ctrl+Y)", Functions: { OnClickFunction: onRedo } },
+        { name: "Copy (Ctrl+C)", Functions: { OnClickFunction: onCopy } }, 
+        { name: "Paste (Ctrl+V)", Functions: { OnClickFunction: onPaste } },
+        { name: "Clear Fuzzing Tree", Functions: { OnClickFunction: onClearTree } }
       ]
     },
     {
@@ -74,8 +87,10 @@ export const getTopMenus = (
     {
       name: "Help",
       elements: [
-        { name: "FFIG Documentation" }, { name: "Keyboard Shortcuts" },
-        { name: "Check for Updates" }, { name: "About FFIG" }
+        { name: "FFIG Documentation" }, 
+        { name: "Keyboard Shortcuts" },
+        { name: "Check for Updates", Functions: { OnClickFunction: onCheckUpdates } }, 
+        { name: "About FFIG", Functions: { OnClickFunction: onAbout } }
       ]
     }
   ];

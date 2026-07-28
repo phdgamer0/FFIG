@@ -1,24 +1,50 @@
 #include "fuzzer.hpp"
+#include <type_traits>
 
-class Fuzzer::FuzzSession : public std::enable_shared_from_this<Fuzzer::FuzzSession> {
+template <typename Stream>
+class Fuzzer::FuzzSessionImpl : public std::enable_shared_from_this<Fuzzer::FuzzSessionImpl<Stream>> {
 public:
-   FuzzSession(boost::asio::io_context& ioc, Fuzzer* parent)
-      : socket_(ioc), timer_(ioc), parent_(parent), buffer_len_(0), has_job_(false), redirect_count_(0), error_retries_(0) {
+   // Generic stream constructor (for TCP)
+   template <typename T = Stream>
+   FuzzSessionImpl(boost::asio::io_context& ioc, Fuzzer* parent, typename std::enable_if<std::is_same<T, boost::asio::ip::tcp::socket>::value>::type* = 0)
+      : stream_(ioc), timer_(ioc), parent_(parent), buffer_len_(0), has_job_(false), redirect_count_(0), error_retries_(0) {
       current_request_.reserve(2048); 
       current_path_.reserve(1024);
       current_body_.reserve(1024);
       scratch_header_.reserve(1024);
-   }      
+      
+      // Prebuild base request line
+      base_request_line_ = parent_->config_.method + " ";
+      if (!parent_->proxy_host_.empty()) {
+          base_request_line_ += (parent_->config_.is_https ? "https://" : "http://") + parent_->host_ + ":" + parent_->port_;
+      }
+   }
+
+   // Constructor for SSL streams
+   template <typename T = Stream>
+   FuzzSessionImpl(boost::asio::io_context& ioc, boost::asio::ssl::context& ctx, Fuzzer* parent, typename std::enable_if<std::is_same<T, boost::asio::ssl::stream<boost::asio::ip::tcp::socket>>::value>::type* = 0)
+      : stream_(ioc, ctx), timer_(ioc), parent_(parent), buffer_len_(0), has_job_(false), redirect_count_(0), error_retries_(0) {
+      current_request_.reserve(2048); 
+      current_path_.reserve(1024);
+      current_body_.reserve(1024);
+      scratch_header_.reserve(1024);
+      
+      // Prebuild base request line
+      base_request_line_ = parent_->config_.method + " ";
+      if (!parent_->proxy_host_.empty()) {
+          base_request_line_ += (parent_->config_.is_https ? "https://" : "http://") + parent_->host_ + ":" + parent_->port_;
+      }
+   }
 
    void start_timeout_heartbeat() {
       timer_.expires_after(std::chrono::seconds(parent_->config_.timeout));
-      timer_.async_wait([this, self = shared_from_this()](const boost::system::error_code& ec) {
+      timer_.async_wait([this, self = this->shared_from_this()](const boost::system::error_code& ec) {
          if (ec) return;
          
          auto now = std::chrono::steady_clock::now();
          if (now - last_activity_ >= std::chrono::seconds(parent_->config_.timeout)) {
             boost::system::error_code ignored;
-            (void)socket_.close(ignored); 
+            lowest_layer().close(ignored); 
          } else {
             start_timeout_heartbeat();
          }
@@ -28,12 +54,12 @@ public:
    void start() {
       last_activity_ = std::chrono::steady_clock::now();
       start_timeout_heartbeat();
-      boost::asio::async_connect(socket_, parent_->resolved_endpoints_,
-         boost::bind(&FuzzSession::on_connect, shared_from_this(), boost::asio::placeholders::error));
+      boost::asio::async_connect(lowest_layer(), parent_->resolved_endpoints_,
+         boost::bind(&FuzzSessionImpl::on_connect, this->shared_from_this(), boost::asio::placeholders::error));
    }
 
 private:
-   tcp::socket socket_;
+   Stream stream_;
    boost::asio::steady_timer timer_;
    Fuzzer* parent_;
    char buffer_[16384]; 
@@ -45,21 +71,30 @@ private:
    std::string current_request_;
    std::string current_path_;
    std::string scratch_header_;
+   std::string base_request_line_;
    const RequestPayload* current_job_ = nullptr;
    std::chrono::steady_clock::time_point last_activity_;
+
+   auto& lowest_layer() {
+      if constexpr (std::is_same_v<Stream, tcp::socket>) {
+         return stream_;
+      } else {
+         return stream_.next_layer();
+      }
+   }
 
    void on_resolve(const boost::system::error_code& ec, tcp::resolver::results_type results) {
       if (ec) {
           handle_error();
           return;
       }
-      boost::asio::async_connect(socket_, results,
-         boost::bind(&FuzzSession::on_connect, shared_from_this(), boost::asio::placeholders::error));
+      boost::asio::async_connect(lowest_layer(), results,
+         boost::bind(&FuzzSessionImpl::on_connect, this->shared_from_this(), boost::asio::placeholders::error));
    }
 
    void handle_error() {
       boost::system::error_code ignored;
-      socket_.close(ignored);
+      lowest_layer().close(ignored);
       timer_.cancel();
       
       if (has_job_) {
@@ -86,10 +121,24 @@ private:
          return;
       }
       boost::system::error_code opt_ec;
-      socket_.set_option(boost::asio::ip::tcp::no_delay(true), opt_ec);
-      socket_.non_blocking(true, opt_ec);
+      lowest_layer().set_option(boost::asio::ip::tcp::no_delay(true), opt_ec);
+      lowest_layer().non_blocking(true, opt_ec);
       buffer_len_ = 0; 
-      do_request(); 
+
+      if constexpr (std::is_same_v<Stream, boost::asio::ssl::stream<tcp::socket>>) {
+         stream_.async_handshake(boost::asio::ssl::stream_base::client,
+            boost::bind(&FuzzSessionImpl::on_handshake, this->shared_from_this(), boost::asio::placeholders::error));
+      } else {
+         do_request(); 
+      }
+   }
+
+   void on_handshake(const boost::system::error_code& ec) {
+      if (ec) {
+         handle_error();
+         return;
+      }
+      do_request();
    }
 
    void do_request() {
@@ -97,7 +146,7 @@ private:
          current_job_ = parent_->get_next_job();
          if (!current_job_) {
             boost::system::error_code ignored_ec;
-            (void)socket_.shutdown(tcp::socket::shutdown_both, ignored_ec);
+            (void)lowest_layer().shutdown(tcp::socket::shutdown_both, ignored_ec);
             (void)timer_.cancel();
             return; 
          }
@@ -112,26 +161,28 @@ private:
          current_body_.append(parent_->config_.post_data);
 
          for (const auto& item : *current_job_) {
-            replace_all(current_path_, item.keyword, item.mutated_word);
-            replace_all(current_body_, item.keyword, item.mutated_word);
+            if (current_path_.find(item.keyword) != std::string::npos) {
+                replace_all(current_path_, item.keyword, item.mutated_word);
+            }
+            if (!current_body_.empty() && current_body_.find(item.keyword) != std::string::npos) {
+                replace_all(current_body_, item.keyword, item.mutated_word);
+            }
          }
       }
 
       current_request_.clear();
-         
-      if (!parent_->proxy_host_.empty()) {
-            current_request_.append(parent_->config_.method).append(" http://").append(parent_->host_).append(":").append(parent_->port_).append(current_path_).append(" HTTP/1.1\r\n");
-      } else {
-            current_request_.append(parent_->config_.method).append(" ").append(current_path_).append(" HTTP/1.1\r\n");
-      }
-      
+      current_request_.append(base_request_line_).append(current_path_).append(" HTTP/1.1\r\n");
       current_request_.append("Host: ").append(parent_->host_).append("\r\n");
       current_request_.append("Connection: keep-alive\r\n");
 
       for (const auto& hdr : parent_->config_.headers) {
             scratch_header_.clear();
             scratch_header_.append(hdr);
-            for (const auto& item : *current_job_) replace_all(scratch_header_, item.keyword, item.mutated_word);
+            for (const auto& item : *current_job_) {
+                if (scratch_header_.find(item.keyword) != std::string::npos) {
+                    replace_all(scratch_header_, item.keyword, item.mutated_word);
+                }
+            }
             current_request_.append(scratch_header_).append("\r\n");
       }
 
@@ -145,21 +196,26 @@ private:
       }
 
       last_activity_ = std::chrono::steady_clock::now();
-      boost::system::error_code write_ec;
-      size_t sent = socket_.write_some(boost::asio::buffer(current_request_), write_ec);
       
-      if (write_ec) {
-         if (write_ec == boost::asio::error::would_block || write_ec == boost::asio::error::try_again) {
-            boost::asio::async_write(socket_, boost::asio::buffer(current_request_.data() + sent, current_request_.size() - sent), 
-                  boost::bind(&FuzzSession::on_write, shared_from_this(), boost::asio::placeholders::error));
+      if constexpr (std::is_same_v<Stream, tcp::socket>) {
+         boost::system::error_code write_ec;
+         size_t sent = stream_.write_some(boost::asio::buffer(current_request_), write_ec);
+         if (write_ec) {
+            if (write_ec == boost::asio::error::would_block || write_ec == boost::asio::error::try_again) {
+               boost::asio::async_write(stream_, boost::asio::buffer(current_request_.data() + sent, current_request_.size() - sent), 
+                     boost::bind(&FuzzSessionImpl::on_write, this->shared_from_this(), boost::asio::placeholders::error));
+            } else {
+               handle_error();
+            }
+         } else if (sent == current_request_.size()) {
+            do_read();
          } else {
-            handle_error();
+            boost::asio::async_write(stream_, boost::asio::buffer(current_request_.data() + sent, current_request_.size() - sent), 
+                  boost::bind(&FuzzSessionImpl::on_write, this->shared_from_this(), boost::asio::placeholders::error));
          }
-      } else if (sent == current_request_.size()) {
-         do_read();
       } else {
-         boost::asio::async_write(socket_, boost::asio::buffer(current_request_.data() + sent, current_request_.size() - sent), 
-               boost::bind(&FuzzSession::on_write, shared_from_this(), boost::asio::placeholders::error));
+         boost::asio::async_write(stream_, boost::asio::buffer(current_request_),
+               boost::bind(&FuzzSessionImpl::on_write, this->shared_from_this(), boost::asio::placeholders::error));
       }
    }
 
@@ -172,9 +228,9 @@ private:
    }
 
    void do_read() {
-      socket_.async_read_some(
+      stream_.async_read_some(
          boost::asio::buffer(buffer_ + buffer_len_, sizeof(buffer_) - buffer_len_),
-         boost::bind(&FuzzSession::on_read, shared_from_this(),
+         boost::bind(&FuzzSessionImpl::on_read, this->shared_from_this(),
             boost::asio::placeholders::error,
             boost::asio::placeholders::bytes_transferred));
    }
@@ -330,7 +386,7 @@ private:
 
             if (connection_close) {
                 boost::system::error_code ignored;
-                socket_.close(ignored);
+                lowest_layer().close(ignored);
                 start(); 
                 return;
             }
@@ -355,10 +411,16 @@ private:
 
 Fuzzer::Fuzzer(const Config& conf, const std::string& host, const std::string& port, const std::string& path_tmpl) 
    : config_(conf), host_(host), port_(port), path_template_(path_tmpl), job_index(0) {
+   if (config_.is_https) {
+      ssl_ctx_ = std::make_shared<boost::asio::ssl::context>(boost::asio::ssl::context::sslv23_client);
+      ssl_ctx_->set_verify_mode(boost::asio::ssl::verify_none);
+   }
+
    if (!config_.proxy_url.empty()) {
       std::string u = config_.proxy_url;
       proxy_port_ = "8080";
       if (u.find("http://") == 0) u = u.substr(7);
+      else if (u.find("https://") == 0) u = u.substr(8);
       size_t colon = u.find(':');
       if (colon != std::string::npos) {
          proxy_host_ = u.substr(0, colon);
@@ -431,6 +493,14 @@ void Fuzzer::execute_fuzzing() {
        proxy_host_.empty() ? host_ : proxy_host_, 
        proxy_port_.empty() ? port_ : proxy_port_
    );
+
+   bool skip_root = false;
+   run_auto_filter_sync("", skip_root);
+   if (skip_root) {
+       master_queue.clear();
+       return;
+   }
+
    int wave = 1;
    while (true) {
       if (!config_.live_mode && wave > 1) {
@@ -440,8 +510,6 @@ void Fuzzer::execute_fuzzing() {
       unsigned int core_count = std::thread::hardware_concurrency();
       if (core_count == 0) core_count = 4;
       int os_threads = std::min((int)core_count, config_.threads);
-      
-      if (os_threads > 4) os_threads = 4; 
 
       std::vector<std::shared_ptr<boost::asio::io_context>> io_contexts;
       for (int i = 0; i < os_threads; ++i) {
@@ -449,7 +517,11 @@ void Fuzzer::execute_fuzzing() {
       }
 
       for (int i = 0; i < config_.threads; ++i) {
-            std::make_shared<FuzzSession>(*io_contexts[i % os_threads], this)->start();
+          if (config_.is_https) {
+              std::make_shared<FuzzSessionImpl<boost::asio::ssl::stream<tcp::socket>>>(*io_contexts[i % os_threads], *ssl_ctx_, this)->start();
+          } else {
+              std::make_shared<FuzzSessionImpl<tcp::socket>>(*io_contexts[i % os_threads], this)->start();
+          }
       }
 
       worker_threads.clear();
@@ -479,101 +551,7 @@ void Fuzzer::execute_fuzzing() {
 
           bool skip_directory = false;
 
-          if (config_.auto_filter && !base_dir.empty()) {
-             try {
-                  boost::asio::io_context sync_ioc;
-                  tcp::resolver resolver(sync_ioc);
-                  tcp::socket sock(sync_ioc);
-                  boost::asio::connect(sock, resolver.resolve(
-                      proxy_host_.empty() ? host_ : proxy_host_, 
-                      proxy_port_.empty() ? port_ : proxy_port_
-                  ));
-                  
-                  std::string dir_req = config_.method + " /" + base_dir + " HTTP/1.1\r\n" +
-                                    "Host: " + host_ + "\r\n" +
-                                    "Connection: keep-alive\r\n\r\n";
-                  
-                  boost::asio::write(sock, boost::asio::buffer(dir_req));
-                  char buf[8192];
-                  boost::system::error_code ec;
-                  size_t len = sock.read_some(boost::asio::buffer(buf), ec);
-                  
-                  if (len > 0) {
-                      std::string resp(buf, len);
-                      if (resp.find("Index of /") != std::string::npos || resp.find("<title>Index of") != std::string::npos) {
-                          if (!config_.live_mode) {
-                              std::cout << "=> Directory listing for /" << base_dir << " (extracting links and skipping fuzzing)\n";
-                          }
-                          skip_directory = true;
-                          
-                          size_t pos = 0;
-                          while ((pos = resp.find("<a href=\"", pos)) != std::string::npos) {
-                              pos += 9;
-                              size_t end_pos = resp.find("\"", pos);
-                              if (end_pos != std::string::npos) {
-                                  std::string link = resp.substr(pos, end_pos - pos);
-                                  
-                                  if (link.find("?") == std::string::npos && 
-                                      link.find("/") != 0 && 
-                                      link.find("http") != 0 &&
-                                      link != "../" && link != "./" && !link.empty()) {
-                                      
-                                      std::string full_path = "/" + base_dir + link;
-                                      bool is_dir = false;
-                                      if (full_path.back() == '/') {
-                                          full_path.pop_back();
-                                          is_dir = true;
-                                      }
-
-                                      register_hit(full_path, is_dir ? 301 : 200, 0); 
-                                  }
-                              }
-                          }
-                      }
-                  }
-
-                  if (!skip_directory) {
-                      std::string random_path = "/" + base_dir + "RANDOM_JUNK_1337_XYZ_ASDF";
-                      std::string req = config_.method + " " + random_path + " HTTP/1.1\r\n" +
-                                        "Host: " + host_ + "\r\n" +
-                                        "Connection: close\r\n\r\n";
-                      
-                      boost::asio::write(sock, boost::asio::buffer(req));
-                      len = sock.read_some(boost::asio::buffer(buf), ec);
-                      
-                      if (len > 0) {
-                          int minor_version = 0, status = 0;
-                          const char* msg = nullptr; size_t msg_len = 0;
-                          struct phr_header headers[32]; size_t num_headers = 32;
-                          
-                          int header_len = phr_parse_response(buf, len, &minor_version, &status, &msg, &msg_len, headers, &num_headers, 0);
-                          if (header_len > 0) {
-                              size_t content_length = 0;
-                              bool has_cl = false;
-                              for (size_t i = 0; i < num_headers; ++i) {
-                                  if (headers[i].name_len == 14 && strncasecmp(headers[i].name, "Content-Length", 14) == 0) {
-                                      size_t cl = 0;
-                                      for (size_t j = 0; j < headers[i].value_len; ++j) {
-                                          if (headers[i].value[j] >= '0' && headers[i].value[j] <= '9') cl = cl * 10 + (headers[i].value[j] - '0');
-                                      }
-                                      content_length = cl;
-                                      has_cl = true;
-                                  }
-                              }
-                              size_t total_size = has_cl ? (header_len + content_length) : len;
-                              
-                              std::lock_guard<std::mutex> lock(queue_mutex);
-                              if (dynamic_f_sizes.find(total_size) == dynamic_f_sizes.end()) {
-                                  dynamic_f_sizes.insert(total_size);
-                                  if (!config_.live_mode) {
-                                      std::cout << status << "      " << config_.method << "        -l       -w      " << total_size << "c Auto-filtering found " << status << "-like response and created new filter; toggle off with --dont-filter\n";
-                                  }
-                              }
-                          }
-                      }
-                  }
-             } catch (...) {}
-          }
+          run_auto_filter_sync(base_dir, skip_directory);
 
           if (skip_directory) continue;
 
@@ -634,7 +612,7 @@ void Fuzzer::register_hit(const std::string& path, int status, size_t size) {
 
    if (config_.live_mode) {
       std::lock_guard<std::mutex> lock(print_mutex);
-      std::cout << "{\"event\":\"hit\",\"path\":\"" << path << "\",\"status\":" << status << ",\"size\":" << size << "}\n";
+      std::cout << get_final_json() << "\n";
    }
 }
 
@@ -667,6 +645,119 @@ void Fuzzer::replace_all(std::string& str, const std::string& from, const std::s
       str.replace(start_pos, from.length(), to);
       start_pos += to.length();
    }
+}
+
+void Fuzzer::run_auto_filter_sync(const std::string& base_dir, bool& skip_directory) {
+    if (!config_.auto_filter) return;
+    try {
+        boost::asio::io_context sync_ioc;
+        tcp::resolver resolver(sync_ioc);
+        
+        auto sync_connect_and_read = [&](const std::string& req, std::string& out_resp) -> bool {
+            tcp::socket sock(sync_ioc);
+            boost::asio::connect(sock, resolver.resolve(
+                proxy_host_.empty() ? host_ : proxy_host_, 
+                proxy_port_.empty() ? port_ : proxy_port_
+            ));
+            
+            char buf[8192];
+            size_t len = 0;
+            boost::system::error_code ec;
+
+            if (config_.is_https) {
+                boost::asio::ssl::stream<tcp::socket> ssl_sock(std::move(sock), *ssl_ctx_);
+                ssl_sock.handshake(boost::asio::ssl::stream_base::client, ec);
+                if (ec) return false;
+                boost::asio::write(ssl_sock, boost::asio::buffer(req), ec);
+                len = ssl_sock.read_some(boost::asio::buffer(buf), ec);
+            } else {
+                boost::asio::write(sock, boost::asio::buffer(req), ec);
+                len = sock.read_some(boost::asio::buffer(buf), ec);
+            }
+            
+            if (len > 0) {
+                out_resp.assign(buf, len);
+                return true;
+            }
+            return false;
+        };
+        
+        std::string dir_req = config_.method + " /" + base_dir + " HTTP/1.1\r\n" +
+                          "Host: " + host_ + "\r\n" +
+                          "Connection: keep-alive\r\n\r\n";
+        
+        std::string resp;
+        if (sync_connect_and_read(dir_req, resp)) {
+            if (resp.find("Index of /") != std::string::npos || resp.find("<title>Index of") != std::string::npos) {
+                if (!config_.live_mode) {
+                    std::cout << "=> Directory listing for /" << (base_dir.empty() ? "" : base_dir) << " (extracting links and skipping fuzzing)\n";
+                }
+                skip_directory = true;
+                
+                size_t pos = 0;
+                while ((pos = resp.find("<a href=\"", pos)) != std::string::npos) {
+                    pos += 9;
+                    size_t end_pos = resp.find("\"", pos);
+                    if (end_pos != std::string::npos) {
+                        std::string link = resp.substr(pos, end_pos - pos);
+                        
+                        if (link.find("?") == std::string::npos && 
+                            link.find("/") != 0 && 
+                            link.find("http") != 0 &&
+                            link != "../" && link != "./" && !link.empty()) {
+                            
+                            std::string full_path = "/" + base_dir + link;
+                            bool is_dir = false;
+                            if (full_path.back() == '/') {
+                                full_path.pop_back();
+                                is_dir = true;
+                            }
+
+                            register_hit(full_path, is_dir ? 301 : 200, 0); 
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!skip_directory) {
+            std::string random_path = "/" + base_dir + "RANDOM_JUNK_1337_XYZ_ASDF";
+            std::string req = config_.method + " " + random_path + " HTTP/1.1\r\n" +
+                              "Host: " + host_ + "\r\n" +
+                              "Connection: close\r\n\r\n";
+            
+            if (sync_connect_and_read(req, resp)) {
+                int minor_version = 0, status = 0;
+                const char* msg = nullptr; size_t msg_len = 0;
+                struct phr_header headers[32]; size_t num_headers = 32;
+                
+                int header_len = phr_parse_response(resp.c_str(), resp.length(), &minor_version, &status, &msg, &msg_len, headers, &num_headers, 0);
+                if (header_len > 0) {
+                    size_t content_length = 0;
+                    bool has_cl = false;
+                    for (size_t i = 0; i < num_headers; ++i) {
+                        if (headers[i].name_len == 14 && strncasecmp(headers[i].name, "Content-Length", 14) == 0) {
+                            size_t cl = 0;
+                            for (size_t j = 0; j < headers[i].value_len; ++j) {
+                                if (headers[i].value[j] >= '0' && headers[i].value[j] <= '9') cl = cl * 10 + (headers[i].value[j] - '0');
+                            }
+                            content_length = cl;
+                            has_cl = true;
+                        }
+                    }
+                    size_t total_size = has_cl ? (header_len + content_length) : resp.length();
+                    
+                    std::lock_guard<std::mutex> lock(queue_mutex);
+                    if (dynamic_f_sizes.find(total_size) == dynamic_f_sizes.end()) {
+                        dynamic_f_sizes.insert(total_size);
+                        if (!config_.live_mode) {
+                            std::cout << status << "      " << config_.method << "        -l       -w      " << total_size << "c Auto-filtering found " << status << "-like response and created new filter; toggle off with --dont-filter\n";
+                        }
+                    }
+                }
+            }
+        }
+    } catch (...) {}
 }
 
 void Fuzzer::generate_job_matrix(const std::string& mode, const std::vector<std::string>& keywords, std::unordered_map<std::string, std::vector<std::string>>& raws, std::unordered_map<std::string, std::vector<std::string>>& muts) {
