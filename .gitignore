@@ -44,3 +44,6 @@ compile_commands.json
 *.py
 *.txt
 !CMakeLists.txt
+
+# Benchmark harness is meant to be shared
+!benchmarks/run_matrix.py

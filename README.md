@@ -1,221 +1,207 @@
 # FFIG (Fast Fuzzing Interface & Graph)
 
 <div align="center">
-    <img width="511" height="511" alt="Gemini_Generated_Image_2vbkns2vbkns2vbk" 
-         src="https://github.com/user-attachments/assets/c4decbd1-bbe0-4da1-9388-3dd2da0c3c9e" />
+    <img width="50%" height="50%" alt="FFIG logo" src="https://github.com/user-attachments/assets/75d0d8da-c894-4338-8d91-7c7104e5e331" />
 </div>
 
-> **A high-performance web fuzzing engine with a modern graphical interface.**
->
-> Built from the ground up in modern C++ to minimize runtime overhead, maximize throughput, and provide real-time telemetry that traditional terminal fuzzers simply cannot.
+FFIG is a web content fuzzer written in C++. It does the same job as ffuf and feroxbuster: take a wordlist, throw it at a URL, tell you what exists. It does that job with a lot less CPU, and on a real network it can be around 40 to 60 times faster, because it sends many requests per round trip instead of one.
 
----
+There are two parts:
 
-# Overview
+- `ffig_core`, the command-line engine. This is the part that works today and the part this README is mostly about.
+- FFIG Desktop, a Tauri/React app in `frontend/` that drives the engine and draws the discovered site as a tree while the scan runs. It is still in development.
 
-FFIG is a next-generation web fuzzing suite consisting of two independent components:
+## Why another fuzzer
 
-* **ffig_core** — a standalone, high-performance C++ fuzzing engine.
-* **FFIG Desktop** *(coming soon)* — a React/TypeScript desktop application that visualizes and controls the core engine in real time.
+ffuf and feroxbuster are good tools and I use both. The itch was twofold. First, a fuzzer spends its whole life doing one tiny thing a few million times, which is exactly the kind of program where it pays to care about every allocation and every syscall. Second, a scan result is a tree, and a terminal shows you a list. The desktop app exists for the second reason. The engine exists for the first.
 
-The objective is simple:
+## Benchmarks
 
-* Match or exceed the performance of existing fuzzers.
-* Provide richer telemetry.
-* Make large-scale fuzzing easier to understand through visualization rather than endless scrolling terminal output.
+Everything below was measured on one laptop (i7-10750H, 6 cores / 12 threads, Linux 7.2) with 40 connections per tool, ffuf 2.3.0 and feroxbuster 2.13.1. Each number is the median of three runs. "CPU" is user plus kernel time, "RAM" is peak resident memory, and "Hits" is how many of the known-good paths in the wordlist the tool reported.
 
----
+You can reproduce all of it with `python3 benchmarks/run_matrix.py --runs 3`. The full output, including context switches, is in [benchmarks/results.md](benchmarks/results.md).
 
-# Why Another Fuzzer?
+### What it looks like against a remote server
 
-Existing fuzzers are excellent.
-FFUF, Feroxbuster, Gobuster, and others have become industry standards for good reason.
-FFIG isn't trying to replace them simply because it has a GUI.
-It's an attempt to rethink both the **performance architecture** and the **user experience**.
-Instead of treating the terminal as the primary interface, FFIG treats the scan itself as data that can be explored, filtered, replayed, and visualized.
+Localhost benchmarks flatter everybody, so this one puts a proxy in the path that delays traffic by 20 ms each way. That is a 40 ms round trip, roughly a server one country over. 20,000 words, HTTPS.
 
----
+| Tool | Wall (s) | Req/s | vs ffuf | CPU (s) | RAM (MB) | Hits |
+|---|---|---|---|---|---|---|
+| ffig | 21.63 | 925 | 1.0x | 0.67 | 69 | 2/2 |
+| ffig `-p 16` | 1.56 | 12,822 | 13.4x | 0.13 | 71 | 2/2 |
+| ffig `-p 64` | 0.57 | 35,091 | 36.8x | 0.11 | 77 | 2/2 |
+| ffig `--http2` | 0.53 | 37,740 | 39.6x | 0.14 | 69 | 2/2 |
+| ffuf | 20.97 | 954 | 1.0x | 2.19 | 25 | 2/2 |
+| ffuf `-http2` | 20.95 | 955 | 1.0x | 2.54 | 24 | 2/2 |
+| feroxbuster (HTTP/2) | 21.13 | 947 | 1.0x | 22.40 | 21 | 2/2 |
 
-# Two Components
+The first row is the honest one to start with. With default settings FFIG is exactly as fast as everything else here, about 940 requests per second. Once latency dominates, throughput is connections divided by round-trip time and no amount of clever C++ changes the arithmetic. What changes it is putting more than one request into each round trip, which is what `-p` (HTTP/1.1 pipelining) and `--http2` (multiplexing) do. ffuf and feroxbuster both speak HTTP/2 here, but each worker still waits for its answer before asking the next question, so they stay at 950.
 
-## ffig_core
+Over plain HTTP with the same delay, `--http2` finishes the list in 0.35 s (59.9x ffuf) and `-p 64` in 0.43 s.
 
-The command-line engine.
+### Raw engine speed
 
-Responsibilities include:
+One million words against a server on the same machine. This measures the client and nothing else, and no real target will ever let you go this fast.
 
-* asynchronous networking
-* recursive enumeration
-* request scheduling
-* payload mutation
-* filtering
-* response parsing
-* JSON telemetry streaming
+HTTPS, Go `net/http` server:
 
-Designed to operate independently without any GUI.
+| Tool | Wall (s) | Req/s | vs ffuf | CPU (s) | RAM (MB) | Hits |
+|---|---|---|---|---|---|---|
+| ffig | 4.24 | 235,849 | 2.1x | 13.60 | 93 | 6/6 |
+| ffig `-p 16` | 2.85 | 350,877 | 3.1x | 5.91 | 93 | 6/6 |
+| ffig `-p 64` | 2.33 | 429,185 | 3.7x | 5.00 | 97 | 6/6 |
+| ffig `--http2` | 4.59 | 217,865 | 1.9x | 9.04 | 93 | 6/6 |
+| ffuf | 8.72 | 114,679 | 1.0x | 60.32 | 113 | 6/6 |
+| ffuf `-http2` | 24.49 | 40,833 | 0.4x | 69.67 | 122 | 6/6 |
+| feroxbuster (HTTP/2) | 22.61 | 44,228 | 0.4x | 74.40 | 129 | 6/6 |
 
----
+HTTP, Go `net/http` server:
 
-## FFIG Desktop
+| Tool | Wall (s) | Req/s | vs ffuf | CPU (s) | RAM (MB) | Hits |
+|---|---|---|---|---|---|---|
+| ffig | 3.14 | 318,471 | 2.7x | 6.31 | 65 | 6/6 |
+| ffig `-p 64` | 2.40 | 416,667 | 3.5x | 3.14 | 65 | 6/6 |
+| ffig `--http2` | 4.05 | 246,914 | 2.1x | 5.38 | 77 | 6/6 |
+| ffuf | 8.36 | 119,617 | 1.0x | 57.19 | 106 | 6/6 |
+| feroxbuster | 7.58 | 131,926 | 1.1x | 42.59 | 132 | 6/6 |
 
-The upcoming desktop application built with React and TypeScript.
-Instead of watching text scroll by, you'll see the target infrastructure evolve live.
+In these two tables the Go server is the bottleneck for FFIG, not the other way round, and HTTP/2 comes out slower than HTTP/1.1 because Go's HTTP/2 server costs more per request. To see what the client can do when the server gets out of the way, there is a tiny epoll server in `benchmarks/raw_server` that answers with a canned response:
 
-Features include:
+| Tool | Wall (s) | Req/s | vs ffuf | CPU (s) | RAM (MB) | Hits |
+|---|---|---|---|---|---|---|
+| ffig | 1.09 | 917,431 | 5.8x | 4.99 | 61 | 6/6 |
+| ffig `-p 16` | 0.13 | 7,692,308 | 48.8x | 0.61 | 65 | 6/6 |
+| ffig `-p 64` | 0.08 | 12,500,000 | 79.2x | 0.42 | 61 | 6/6 |
+| ffuf | 6.34 | 157,729 | 1.0x | 57.13 | 117 | 6/6 |
+| feroxbuster | 5.33 | 187,617 | 1.2x | 39.87 | 130 | 6/6 |
 
-* Live directory tree expansion
-* Real-time statistics
-* Searchable results
-* Interactive filtering
-* One-click browser launch
-* Workspace saving
-* Scan history
-* Configuration profiles
-* JSON export
+Twelve million requests per second is a number about a toy server and a loopback interface. The useful thing it shows is where the costs are: the same million requests take 57 CPU-seconds in ffuf and 0.42 in FFIG.
 
-Terminal output is linear but infrastructure isn't.
+### Does it lose results
 
----
+Speed is easy if you are allowed to drop things. The harness has a second wordlist aimed at responses that tend to trip up hand-written HTTP clients: a 100 KB page, a chunked response, a server that closes the connection after answering, a response with no length that just ends, and (HTTPS only) a page that is served only when the client sends the right SNI name.
 
-# Architecture
+| Tool | HTTP | HTTPS by hostname |
+|---|---|---|
+| ffig | 5/5 | 6/6 |
+| ffig `-p 16` | 5/5 | 6/6 |
+| ffig `-p 64` | 5/5 | 6/6 |
+| ffig `--http2` | 5/5 | 6/6 |
+| ffuf | 5/5 | 6/6 |
+| ffuf `-http2` | n/a | 6/6 |
+| feroxbuster | 5/5 | 6/6 |
 
-FFIG was designed around one principle:
+Separately, a run that matches every status code on the 1M list accounts for all 1,000,000 responses with `-p 64` and with `--http2`.
 
-> **Don't waste CPU cycles doing work that doesn't contribute to finding new content.**
+### What these numbers do not tell you
 
-Some of the techniques used include:
+All of this ran on localhost against test servers written for the purpose. Nothing here was measured against nginx, Apache or a CDN. Pipelining in particular depends on the server: some cap how many requests they will take per connection, some ignore pipelined requests entirely. FFIG notices a server that closes instead of answering and falls back to one request at a time on that connection, but try `-p 8` on a machine you own before trusting `-p 64` anywhere. HTTP/2 is the safer way to get the same effect, since it is something servers support on purpose.
 
-## Zero-Allocation Hot Paths
+## How it gets the speed
 
-Critical networking paths avoid repeated heap allocations wherever practical.
-Buffers are preallocated and reused to minimize allocator overhead and reduce lock contention.
+None of this is exotic. It is mostly a list of things the engine does not do.
 
----
+**It never builds the job list.** The obvious design reads the wordlist into a vector of strings and then builds a second vector of jobs. With a million words that is a few million small allocations before the first packet leaves. FFIG reads each wordlist file into one buffer and keeps a list of views into it. A job is just a number. When a connection wants job 734,112, the engine works out which word from which list that is on the spot (for clusterbomb mode this is the same arithmetic as reading the digits of a number in a mixed base). Recursion into a discovered directory adds one prefix string to a list instead of copying the whole job set. Loading a 1M-word list went from about a second to about 35 ms, and memory from over 300 MB to about 60.
 
-## Cache-Friendly Processing
+**Requests are assembled, not searched.** The URL, headers and body are split at the `FUZZ` positions once, at startup. Building a request is then a short run of appends into a buffer that is reused for the life of the connection. There is no find-and-replace in the hot path.
 
-Request generation, payload mutation, and parsing are designed to maximize locality and minimize unnecessary copies.
+**Response bodies are counted, not stored.** The engine needs a status code and a size. It parses the headers with picohttpparser, works out how long the body is, and then reads and discards until it has seen that many bytes. A 2 GB download costs the same 16 KB buffer as a 404.
 
----
+**One thread per core, many connections per thread.** Each worker thread runs its own event loop and owns its connections outright, so nothing on the request path takes a lock. Job numbers are handed out from a shared atomic counter in blocks of 64, which means a thread touches shared memory about once every 64 requests.
 
-## Dedicated Worker Architecture
+**One write, one read.** At this point about 80% of the remaining CPU time is the kernel's TCP stack. A request/response costs one `sendto` and one `recvfrom`, and that is the floor for one-at-a-time HTTP. I tried the usual suspects for going lower: asio's lock-free mode, a pile of compiler flags, an io_uring backend. None of them moved the wall-clock number, and io_uring was 10% slower. They are not in the build.
 
-Instead of having every worker compete over shared state, workers operate as independently as possible while minimizing synchronization overhead.
+**Pipelining (`-p N`).** HTTP/1.1 allows a client to send several requests without waiting for the answers, as long as the answers come back in order. FFIG writes N requests in a single `sendto`, then reads the N responses back. That divides the syscall count by N on localhost, and on a real network it divides the number of round trips by N, which is the part that matters. If the server closes the connection partway through a batch, the unanswered requests are sent again on a new connection. If it closes after the very first response, FFIG concludes the server does not do pipelining and stops trying on that connection.
 
----
+**HTTP/2 (`--http2`).** Same idea with the server's blessing. One connection carries up to 100 requests at a time as independent streams (`-p N` changes the number), and a slow response does not hold up the ones behind it. Framing and header compression are handled by nghttp2. Over HTTPS the protocol is negotiated during the TLS handshake, and FFIG falls back to HTTP/1.1 if the server says no.
 
-## Smart Heuristic Filtering
+**The allocator is mimalloc**, which is a small win for the bits that still allocate.
 
-One of FFIG's largest advantages isn't raw throughput.
-It's avoiding unnecessary work.
-When targets expose directory listings or other discoverable resources, FFIG can automatically extract valid paths and expand the search tree without blindly brute-forcing every possible candidate.
-The result is dramatically fewer unnecessary HTTP requests while discovering the same infrastructure.
+## Building
 
----
+You need CMake, a C++20 compiler, Boost (headers only, for asio), OpenSSL and libnghttp2. mimalloc and unordered_dense are fetched by CMake.
 
-# Benchmarks
+```
+# Arch
+sudo pacman -S cmake boost openssl libnghttp2
+# Debian / Ubuntu
+sudo apt install cmake g++ libboost-dev libssl-dev libnghttp2-dev pkg-config
 
-**Benchmark Environment**
+make
+```
 
-* Local Apache server
-* Recursive redirects (301)
-* 404 responses
-* Approximately 1,000,000 conceptual paths
-* 60 concurrent workers
+The binary ends up at `build/ffig_core`.
 
-These benchmarks are intended to isolate client-side overhead under ideal networking conditions. Real-world performance will vary depending on latency, bandwidth, server behavior, and target configuration.
+## Usage
 
-| Tool                       | Language |                                    Throughput | Wall Time |  Peak RAM |
-| -------------------------- | -------- | --------------------------------------------: | --------: | --------: |
-| **FFIG (Smart Filter)**    | **C++**  | **~1,492,000 effective path evaluations/sec** | **0.67s** | **40 MB** |
-| **FFIG (Raw Brute Force)** | **C++**  |                **~189,390 HTTP requests/sec** | **5.28s** | **75 MB** |
-| Feroxbuster                | Rust     |                    ~171,230 HTTP requests/sec |     5.84s |     32 MB |
-| FFUF                       | Go       |                     ~54,580 HTTP requests/sec |    18.32s |     39 MB |
-| Wfuzz                      | Python   |                     ~24,670 HTTP requests/sec |    40.52s |    335 MB |
-| Gobuster                   | Go       | N/A (recursion unsupported in this benchmark) |     5.00s |     23 MB |
+```
+ffig_core -u https://target.example/FUZZ -w words.txt
+```
 
-**Effective throughput** represents the number of path evaluations completed after heuristic pruning eliminated large numbers of unnecessary network requests. It should not be interpreted as raw HTTP requests per second.
+A few more realistic ones:
 
----
+```
+# recursive, two levels deep, 60 connections
+ffig_core -u https://target.example/FUZZ -w words.txt -t 60 -R -D 2
 
-# Feature Highlights
+# HTTP/2, 100 streams on each of 20 connections
+ffig_core -u https://target.example/FUZZ -w words.txt -t 20 --http2
 
-* Recursive directory discovery
-* Sniper
-* Pitchfork
-* Clusterbomb
-* Smart response filtering
-* Proxy support
-* Custom headers
-* POST body fuzzing
-* Automatic Content-Length calculation
-* OpenSSL-powered hashing utilities
-* JSON telemetry output
-* Workspace support *(planned)*
-* Visual directory mapping *(planned)*
+# HTTP/1.1 pipelining, 16 requests per round trip
+ffig_core -u http://target.example/FUZZ -w words.txt -p 16
 
----
+# two wordlists, every combination, with a header
+ffig_core -u https://target.example/USER/FILE -w users.txt:USER -w files.txt:FILE \
+          -H "X-Forwarded-For: 127.0.0.1"
+```
 
-# Why Not Just Use FFUF or any other Fuzzer?
+| Flag | Meaning |
+|---|---|
+| `-u, --url` | Target URL containing the keyword |
+| `-w, --wordlist` | `path` or `path:KEYWORD` (default keyword `FUZZ`); repeatable |
+| `-m, --mode` | `clusterbomb` (default), `pitchfork` or `sniper` |
+| `-t, --threads` | Number of connections (default 40) |
+| `-p, --pipeline` | Requests per round trip on HTTP/1.1, or streams per connection with `--http2` |
+| `-2, --http2` | Use HTTP/2 |
+| `-X, --method` | HTTP method (default GET) |
+| `-H, --header` | Extra header; repeatable; may contain keywords |
+| `-d, --data` | Request body; may contain keywords |
+| `-c, --match-code` | Status codes to report (default `200,204,301,302,307,401,403,405,500`) |
+| `-f, --filter-code` | Status codes to hide |
+| `-S, --match-size` / `-F, --filter-size` | Report or hide by response size |
+| `-A, --dont-filter` | Turn off the automatic "this is what a 404 looks like here" filter |
+| `-R, --recursion` / `-D, --recursion-depth` | Fuzz inside discovered directories |
+| `-r, --redirect` | Follow redirects (same host only) |
+| `-M, --mutator` | Hash each word before sending (`md5`, `sha256`, ...) |
+| `-x, --proxy` | HTTP proxy |
+| `-T, --timeout` | Seconds before a silent connection is dropped (default 10) |
+| `-l, --live` | Emit JSON as results arrive, for the desktop app |
 
-Because sometimes performance matters.
-Sometimes visualization matters.
-Sometimes you simply want to know **what the scanner is doing** instead of watching 30,000 terminal lines scroll past.
-FFIG is designed to make both possible.
+Two things worth knowing. Sizes are header plus body bytes on HTTP/1.1 and body bytes only on HTTP/2, because HTTP/2 headers are compressed and have no meaningful size. And when a directory turns out to have an index listing, FFIG reads the links out of it and skips brute-forcing that directory.
 
----
+Please read [SECURITY.md](SECURITY.md) before pointing this at anything. The short version: only scan what you are allowed to scan, TLS certificates are not verified, and do not combine `-p` with POST.
 
-# About Go
+## About Go
 
-Go is an excellent language.
-FFUF is an excellent tool.
-But allocation-heavy workloads inevitably involve garbage collection, and even highly optimized garbage collectors still introduce runtime overhead.
-FFIG keeps the hottest execution paths under explicit memory management so the CPU can spend more time pushing packets and less time cleaning up allocations.
+Go is a good language and ffuf is a good tool. But a fuzzer allocates a little bit for every request, a garbage collector has to come round and tidy that up, and in the tables above the tidying shows up as about 57 CPU-seconds per million requests. FFIG keeps the request path free of allocations so there is nothing to collect.
 
-*(Besides... if Go's garbage collector was truly perfect, it would've collected the language by now.)*
+(If Go's garbage collector were truly perfect, it would have collected the language by now.)
 
----
+## About Rust
 
-# About Rust
+Rust is fast and feroxbuster is the proof. Every benchmark like this one eventually attracts someone who says "rewrite it in Rust", so to save time: no. Not because Rust is slow or bad. C++ gave the control over memory layout and I/O that this project wanted, and the networking libraries were already there.
 
-Rust is fast.
-Feroxbuster proves that.
-But every benchmark eventually summons someone who confidently declares:
+(Sometimes you really can allocate memory without a borrow checker holding your hand. Sometimes you then spend an evening with AddressSanitizer. Both things are true.)
 
-> "Rewrite it in Rust."
+## Roadmap
 
-We decided to stay with C++ instead.
-Not because Rust is slow or Bad.
-Simply because modern C++ gives us the level of control we wanted over networking, memory layout, and low-level optimization.
+- Desktop app: live tree view, search, filters, saved workspaces
+- A counter for requests that were dropped after repeated failures
+- TLS session reuse on reconnect
+- HTTP/2 through proxies
+- Benchmarks against real nginx and Apache instead of test servers
+- Rate limiting
 
-*(Sometimes you really can allocate memory without a borrow checker holding your hand.)*
+## License
 
----
-
-# Roadmap
-
-* Desktop GUI
-* Interactive scan visualization
-* Session replay
-* Distributed fuzzing
-* HTTP/2 support
-* Additional protocol support
-* Plugin system
-* Workspace synchronization
-* Performance profiling dashboard
-
----
-
-# Philosophy
-
-Performance is only useful when people can actually understand what the scanner is discovering.
-FFIG aims to combine the speed expected from a modern native C++ application with the usability expected from modern desktop software.
-Fast enough for power users.
-Simple enough that you don't need a 300-character command every time you want to fuzz a target.
-
----
-
-## Status
-
-Development is active.
-Documentation, installation instructions, and public releases are coming soon.
+See [LICENSE](LICENSE).

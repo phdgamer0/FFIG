@@ -1,299 +1,380 @@
 #pragma once
 
-#include <iostream>
+#include <algorithm>
+#include <ankerl/unordered_dense.h>
+#include <atomic>
+#include <boost/asio.hpp>
+#include <boost/asio/ssl.hpp>
+#include <boost/bind/bind.hpp>
 #include <fstream>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <openssl/evp.h>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <vector>
-#include <unordered_map>
-#include <unordered_set>
-#include <atomic>
-#include <mutex>
-#include <memory>
-#include <stdexcept>
-#include <algorithm>
-#include <sstream>
 #include <strings.h>
-#include <openssl/evp.h>
-#include <boost/asio.hpp>
-#include <boost/bind/bind.hpp>
-#include <boost/asio/ssl.hpp>
+#include <thread>
+#include <vector>
 
-#include "trie.hpp"
 #include "picohttpparser.h"
+#include "trie.hpp"
 
 using boost::asio::ip::tcp;
 
 struct WordlistInfo {
-   public:
-   std::string path;
+public:
+  std::string path;
 
-   public:
-   std::string keyword;
-
+public:
+  std::string keyword;
 };
 
 struct Config {
-   public:
-   std::string url;
+public:
+  std::string url;
 
-   public:
-   std::string mode = "clusterbomb";
+public:
+  std::string mode = "clusterbomb";
 
-   public:
-   std::string method = "GET";
+public:
+  std::string method = "GET";
 
-   public:
-   std::string post_data;
+public:
+  std::string post_data;
 
-   public:
-   std::string mutator;
+public:
+  std::string mutator;
 
-   public:
-   std::string proxy_url;
+public:
+  std::string proxy_url;
 
-   public:
-   std::string match_codes = "200,204,301,302,307,401,403,405,500";
+public:
+  std::string match_codes = "200,204,301,302,307,401,403,405,500";
 
-   public:
-   std::string filter_codes;
+public:
+  std::string filter_codes;
 
-   public:
-   std::string match_sizes;
+public:
+  std::string match_sizes;
 
-   public:
-   std::string filter_sizes;
+public:
+  std::string filter_sizes;
 
-   public:
-   std::vector<WordlistInfo> wordlists;
+public:
+  std::vector<WordlistInfo> wordlists;
 
-   public:
-   std::vector<std::string> headers;
+public:
+  std::vector<std::string> headers;
 
-   public:
-   int threads = 40;
+public:
+  int threads = 40;
 
-   public:
-   int timeout = 10;
+public:
+  // HTTP/1.1: requests pipelined per round trip (0/1 = off).
+  // HTTP/2: concurrent streams per connection (0 = default of 100).
+  int pipeline = 0;
 
-   public:
-   int recursion_depth = 0;
+public:
+  bool http2 = false;
 
-   public:
-   bool recursion = false;
+public:
+  int timeout = 10;
 
-   public:
-   bool follow_redirects = false;
+public:
+  int recursion_depth = 0;
 
-   public:
-   bool live_mode = false;
+public:
+  bool recursion = false;
 
-   public:
-   bool auto_filter = true;
+public:
+  bool follow_redirects = false;
 
-   public:
-   bool is_https = false;
+public:
+  bool live_mode = false;
 
+public:
+  bool auto_filter = true;
+
+public:
+  bool is_https = false;
 };
 
 class Fuzzer {
-   public:
-   struct JobItem {
-      public:
-      std::string raw_word;
+public:
+  // One loaded wordlist. The file is read once into `blob`; `words` are views
+  // into it, so a 1M-line list costs one allocation instead of millions.
+  struct Wordlist {
+  public:
+    std::string keyword;
 
-      public:
-      std::string mutated_word;
+  public:
+    std::vector<char> blob;
 
-      public:
-      std::string keyword;
-      
-   };
+  public:
+    std::vector<std::string_view> words;
 
-   public:
-   using RequestPayload = std::vector<JobItem>;
+  public:
+    std::vector<std::string> mutated; // only filled when a mutator is active
 
-   private:
-   template <typename Stream> class FuzzSessionImpl;
+  public:
+    size_t size() const { return words.size(); }
 
-   private:
-   Config config_;
+  public:
+    std::string_view word(size_t i) const {
+      return mutated.empty() ? words[i] : std::string_view(mutated[i]);
+    }
+  };
 
-   private:
-   std::shared_ptr<boost::asio::ssl::context> ssl_ctx_;
+public:
+  // A request fragment pre-split at keyword positions, so building a request
+  // is a handful of appends instead of find/replace passes.
+  struct Template {
+    struct Seg {
+      std::string lit; // literal text
+      int kw;          // wordlist index that follows `lit`, or -1
+    };
+    std::vector<Seg> segs;
+  };
 
-   private:
-   std::unordered_set<int> m_codes;
+public:
+  enum class Mode { None, Clusterbomb, Pitchfork, Sniper };
 
-   private:
-   std::unordered_set<int> f_codes;
+private:
+  template <typename Stream> class FuzzSessionImpl;
 
-   private:
-   std::unordered_set<int> m_sizes;
+private:
+  template <typename Stream> class H2SessionImpl;
 
-   private:
-   std::unordered_set<int> f_sizes;
+private:
+  Config config_;
 
-   private:
-   std::unordered_set<size_t> dynamic_f_sizes;
+private:
+  std::shared_ptr<boost::asio::ssl::context> ssl_ctx_;
 
-   private:
-   std::mutex queue_mutex;
+private:
+  ankerl::unordered_dense::set<int> m_codes;
 
-   private:
-   std::mutex print_mutex;
+private:
+  ankerl::unordered_dense::set<int> f_codes;
 
-   private:
-   std::string host_;
+private:
+  ankerl::unordered_dense::set<int> m_sizes;
 
-   private:
-   std::string port_;
+private:
+  ankerl::unordered_dense::set<int> f_sizes;
 
-   private:
-   std::string path_template_;
+private:
+  ankerl::unordered_dense::set<size_t> dynamic_f_sizes;
 
-   private:
-   std::string proxy_host_;
+private:
+  std::mutex queue_mutex;
 
-   private:
-   std::string proxy_port_;
+private:
+  std::mutex print_mutex;
 
-   private:
-   Trie results_trie;
+private:
+  std::string host_;
 
-   private:
-   std::vector<std::thread> worker_threads;
+private:
+  std::string port_;
 
-   private:
-   std::vector<RequestPayload> master_queue;
+private:
+  std::string path_template_;
 
-   private:
-   std::vector<RequestPayload> template_queue;
+private:
+  std::string proxy_host_;
 
-   private:
-   std::vector<std::string> discovered_dirs;
+private:
+  std::string proxy_port_;
 
-   private:
-   tcp::resolver::results_type resolved_endpoints_;
+private:
+  Trie results_trie;
 
-   private:
-   std::atomic<size_t> job_index;
+private:
+  std::vector<std::thread> worker_threads;
 
-   public:
-   /*
+private:
+  std::vector<Wordlist> wordlists_;
+
+private:
+  Mode mode_ = Mode::None;
+
+private:
+  size_t template_count_ = 0; // jobs per directory prefix
+
+private:
+  size_t total_jobs_ = 0; // template_count_ * wave_prefixes_.size()
+
+private:
+  std::vector<std::string> wave_prefixes_; // directory prefixes of this wave
+
+private:
+  Template path_tmpl_c_;
+
+private:
+  Template tail_tmpl_; // " HTTP/1.1\r\nHost: ...\r\n" + user headers
+
+private:
+  Template body_tmpl_;
+
+private:
+  std::string head_prefix_; // "GET " (+ absolute URI prefix when proxied)
+
+private:
+  std::string sni_host_; // empty when the target is an IP literal
+
+private:
+  bool is_head_ = false;
+
+private:
+  std::vector<Template> header_tmpls_; // user headers, for HTTP/2
+
+private:
+  std::string h2_authority_; // host[:port] for the :authority header
+
+private:
+  int h2_streams_ = 100; // concurrent streams per HTTP/2 connection
+
+private:
+  std::vector<std::string> discovered_dirs;
+
+private:
+  tcp::resolver::results_type resolved_endpoints_;
+
+private:
+  std::atomic<size_t> job_index;
+
+public:
+  /*
    *@brief "Initializes the Fuzzer instance."
    *@params "conf (Config&), host (string), port (string), path_tmpl (string)"
    *@paragraph "Sets up the core components before fuzzing."
    *@returns "void"
    */
-   Fuzzer(const Config& conf, const std::string& host, const std::string& port, const std::string& path_tmpl);
+  Fuzzer(const Config &conf, const std::string &host, const std::string &port,
+         const std::string &path_tmpl);
 
-   public:
-   /*
+public:
+  /*
    *@brief "Creates a cryptographic hash of the given payload."
    *@params "input (string), algo (string) indicating hashing method"
    *@paragraph "Calculates payload hashing values using EVP."
    *@returns "std::string"
    */
-   static std::string hash_payload(const std::string& input, const std::string& algo);
+  static std::string hash_payload(const std::string &input,
+                                  const std::string &algo);
 
-   public:
-   /*
+public:
+  /*
    *@brief "Prepares job structures in memory."
    *@params "None"
    *@paragraph "Reads the wordlists and loads into vector payload matrices."
    *@returns "void"
    */
-   void load_and_prepare();
+  void load_and_prepare();
 
-   public:
-   /*
+public:
+  /*
    *@brief "Executes the main fuzzing engine loops."
    *@params "None"
    *@paragraph "Manages sockets and concurrent thread execution paths."
    *@returns "void"
    */
-   void execute_fuzzing();
+  void execute_fuzzing();
 
-   public:
-   /*
-   *@brief "Retrieves the next batched job payload from memory."
-   *@params "None"
-   *@paragraph "Utilizes thread-local fetch routines."
-   *@returns "const RequestPayload*"
+public:
+  /*
+   *@brief "Claims the next job index."
+   *@params "idx (size_t&) receives the job index"
+   *@paragraph "Utilizes thread-local batches of 64 to avoid contention."
+   *@returns "bool, false when the wave is exhausted"
    */
-   const RequestPayload* get_next_job();
+  bool get_next_job(size_t &idx);
 
-   public:
-   /*
+public:
+  /*
+   *@brief "Decodes a job index into its words."
+   *@params "idx, words (array of wordlists_.size() views), prefix"
+   *@paragraph "Jobs are never materialised; the index is decoded on demand.
+   * A view with a null data() means that keyword is left untouched (sniper)."
+   *@returns "void"
+   */
+  void resolve_job(size_t idx, std::string_view *words,
+                   std::string_view &prefix) const;
+
+public:
+  /*
+   *@brief "Appends a template to out with the job's words substituted."
+   *@params "t (Template), out (string&), words, prefix"
+   *@returns "void"
+   */
+  void expand(const Template &t, std::string &out,
+              const std::string_view *words, std::string_view prefix) const;
+
+public:
+  /*
    *@brief "Verifies if the response validates against matching filters."
    *@params "status (int) the status code, size (size_t) response size"
    *@paragraph "Evaluates code against preset config matching routines."
    *@returns "bool"
    */
-   bool is_match(int status, size_t size);
+  bool is_match(int status, size_t size);
 
-   public:
-   /*
+public:
+  /*
    *@brief "Records a successful match outcome."
    *@params "path (string), status (int), size (size_t)"
    *@paragraph "Registers hits properly internally into tries."
    *@returns "void"
    */
-   void register_hit(const std::string& path, int status, size_t size);
+  void register_hit(const std::string &path, int status, size_t size);
 
-   public:
-   /*
+public:
+  /*
    *@brief "Obtains the final parsed JSON from Trie structures."
    *@params "None"
    *@paragraph "Invokes internal JSON string generation mechanics."
    *@returns "std::string"
    */
-   std::string get_final_json();
+  std::string get_final_json();
 
-   private:
-   /*
-   *@brief "Utility string replacing method."
-   *@params "str (string&), from (string), to (string)"
-   *@paragraph "Performative substring replacing without reallocation spikes."
-   *@returns "void"
-   */
-   static void replace_all(std::string& str, const std::string& from, const std::string& to);
-
-   private:
-   /*
+private:
+  /*
    *@brief "Parses integer ranges from arguments."
    *@params "input (string)"
    *@paragraph "Splits arguments containing dashes and commas."
-   *@returns "std::unordered_set<int>"
+   *@returns "ankerl::unordered_dense::set<int>"
    */
-   std::unordered_set<int> parse_ranges(const std::string& input);
+  ankerl::unordered_dense::set<int> parse_ranges(const std::string &input);
 
-   private:
-   /*
-   *@brief "Prepares fuzz matrices inside memory."
-   *@params "mode (string), keywords (vector), raws (unordered_map), muts (unordered_map)"
-   *@paragraph "Allocates permutation combinations for multi-wordlist attacks."
-   *@returns "void"
+private:
+  /*
+   *@brief "Splits text at keyword occurrences."
+   *@params "text (string)"
+   *@paragraph "On overlapping keywords the earliest, then longest, wins."
+   *@returns "Template"
    */
-   void generate_job_matrix(const std::string& mode, const std::vector<std::string>& keywords, std::unordered_map<std::string, std::vector<std::string>>& raws, std::unordered_map<std::string, std::vector<std::string>>& muts);
+  Template compile_template(const std::string &text) const;
 
-   private:
-   /*
-   *@brief "Constructs recursive clusterbomb combinatorials."
-   *@params "index (size_t), current (RequestPayload&), keywords, raws, muts"
-   *@paragraph "Recurses to permute elements."
-   *@returns "void"
+private:
+  /*
+   *@brief "Checks that the TLS server negotiates HTTP/2 via ALPN."
+   *@params "None"
+   *@returns "bool"
    */
-   void build_clusterbomb(size_t index, RequestPayload& current, const std::vector<std::string>& keywords, std::unordered_map<std::string, std::vector<std::string>>& raws, std::unordered_map<std::string, std::vector<std::string>>& muts);
+  bool probe_h2();
 
-   private:
-   /*
+private:
+  /*
    *@brief "Synchronously filters junk responses and directory listings."
    *@params "base_dir (const string&), skip_directory (bool&)"
-   *@paragraph "Issues a synchronous baseline request for a directory to establish auto-filtering variables before fuzzing begins."
+   *@paragraph "Issues a synchronous baseline request for a directory to
+   * establish auto-filtering variables before fuzzing begins."
    *@returns "void"
    */
-   void run_auto_filter_sync(const std::string& base_dir, bool& skip_directory);
-
+  void run_auto_filter_sync(const std::string &base_dir, bool &skip_directory);
 };
