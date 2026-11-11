@@ -64,8 +64,12 @@
 // directory path branch can crawl
 
 // --- ELECTRON INTERFACE INTERACTION ---
-// -l, --live           : Boolean operational loop parameter forcing immediate
-// newline-delimited raw JSON telemetry via stdout
+// -l, --live           : Newline-delimited JSON events on stdout instead of
+// the text output. One object per line, "t" names the kind:
+//   {"t":"hit","path":"/admin","status":301,"size":162}
+//   {"t":"prog","done":1200,"total":20000,"hits":3,"dropped":0}  (10 per sec)
+//   {"t":"log","msg":"..."}
+//   {"t":"done","done":20000,"total":20000,"hits":3,"dropped":0}
 
 void print_usage() {
   std::cerr << "Usage: ffig_core -u <url> -w <wordlist:KEYWORD> [options]\n";
@@ -240,6 +244,10 @@ int main(int argc, char *argv[]) {
     if (!config.live_mode) {
       std::cout << "\n[+] Fuzzing Complete. Extracted Trie Data:\n";
       std::cout << fuzzer.get_final_json() << "\n";
+      if (fuzzer.dropped() > 0)
+        std::cerr << "[!] " << fuzzer.dropped()
+                  << " requests were abandoned after repeated errors; results "
+                     "may be incomplete\n";
     }
   } catch (const std::exception &e) {
     std::cerr << "[-] Fatal Exception: " << e.what() << "\n";

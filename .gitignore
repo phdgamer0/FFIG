@@ -47,3 +47,4 @@ compile_commands.json
 
 # Benchmark harness is meant to be shared
 !benchmarks/run_matrix.py
+!benchmarks/app_memory.py

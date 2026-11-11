@@ -4,813 +4,599 @@
   padding: 0;
   user-select: none;
   -webkit-user-select: none;
-  
-  /* 2. Kills the ability to click and drag UI elements into input fields */
   -webkit-user-drag: none;
 }
-input, select, textarea {
+
+input, textarea, .selectable, .log-line, .inspector-path {
   user-select: text;
   -webkit-user-select: text;
 }
-.ffig-app-container {
+
+html, body, #root {
+  height: 100%;
+  overflow: hidden;
+}
+
+/* Colours come from the active theme (theme.tsx) as custom properties on
+   .app. Everything else is derived from those here. */
+.app {
+  --border: color-mix(in srgb, var(--master-text) 14%, transparent);
+  --hover: color-mix(in srgb, var(--master-text) 7%, transparent);
+  --field-bg: color-mix(in srgb, var(--master-text) 5%, var(--master-bg));
+  --dim: color-mix(in srgb, var(--master-text) 55%, var(--master-bg));
+  --mono: ui-monospace, "JetBrains Mono", "DejaVu Sans Mono", "Cascadia Mono", monospace;
+
   display: flex;
   flex-direction: column;
-  height: 100vh;
-  width: 100vw;
-  overflow: hidden;
-  background: var(--master-bg);
-  font-family: arial;
-  color: var(--master-text);
-  font-size: 88%
-  
-}
-
-.ffig-header-helper-container {
-  padding-top: 0.1%;
-}
-
-.URL-Bar{
-  width: 90%;
-  height: 70%
-  
-}
-
-#UrlBarInputField {
-  width: 100%;
-  height: 100%;
-  padding-left: 10px;
-  padding-top: 0.1% ;
-  border: none;
-  border-radius: 5px;
-  background: var(--master-bg);
-  color: var(--master-text);
-  font-size: 18px;
-
-}
-#UrlBarInputField::placeholder {
-  color: var(--master-text);
-}
-
-.ffig-header-container-mid {
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  width: 80%;
-}
-
-.ffig-header-container-left {
-  display: flex;
-  align-items: center;
-  width: 20%;
-  gap: 15px;
-}
-  
-.ffig-header-container-left-select-right {
-  display: flex;
-  align-items: center;
-  height: 67%;
-}
-
-.ffig-header-container-left-import-config {
-  display: flex;
-  align-items: center;
-  justify-content: left;
-  height: 67%;
-  flex: 1;
-  padding-left: 10px;
-}
-#import-config {
-  align-items: center;
-  width: 35%;
-  height: 100%;
-  justify-content: center;
-  background: var(--master-bg);
-  color: var(--master-text);
-  border: none;
-  border-radius: 5px;
-  font-size: 18px;
-}
-#GET-POST {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
   height: 100%;
   background: var(--master-bg);
-  color: var(--helper-text);
-  border-radius: 3px;
-  padding-left: 10px;
-  padding-right: 10px;
-  border: none;
-  font-size: 18px;
-  -webkit-appearance: none;
-  -moz-appearance: none;
-  appearance: none;
-}
-option, button, input, select {
-  font-family: inherit;
-}
-
-.ffig-header-container-right {
-  display: flex;
-  align-items: center;
-  width: 20%;
-  height: 100%;
-  gap: 15px;
-}
-
-.Fuzz-button-container {
-  display: flex;
-  height: 65%;
-}
-.Fuzz-export-button-container {
-  display: flex;
-  justify-content: right;
-  padding-right: 10px;
-  align-items: center;
-  flex: 1;
-  height: 67%;
-
-}
-#Fuzz-Launch-Button {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  height: 100%;
-  background: var(--launch-bg);
   color: var(--master-text);
-  border: none;
-  border-radius: 5px;
-  font-size: 20px;
-  padding-left: 40px;
-  padding-right: 40px;
-}
-#Fuzz-export-button {
-  align-items: center;
-  justify-content: center;
-  border: none;
-  height: 100%;
-  width: 30%;
-  border: none;
-  border-radius: 5px;
-  font-size: 18px;
-  background: var(--master-bg);
-  color: var(--master-text);
-}
-.ffig-header-helper-container span {
-  padding-left: 10px;
-  cursor: pointer; 
-
-}
-.ffig-header-helper-container {
-  display: flex;
-  flex-direction: row;
-  height: 2.5vh;
-  width: 100vw;
-  overflow: visible;
-  background: var(--helper-bg);
+  font: 14.5px/1.4 system-ui, -apple-system, "Segoe UI", "Noto Sans", sans-serif;
 }
 
-.ffig-header-container {
-  display: flex;
-  flex-direction: row; /* FIXED: Now Left/Mid/Right sit side-by-side */
-  height: 5vh;
-  width: 100vw;
-  overflow: hidden;
-  background: var(--header-bg);
+button, input, select, textarea {
+  font: inherit;
+  color: inherit;
+  outline: none;
 }
 
-.ffig-main-container {
-  display: flex;
-  flex-direction: row; /* FIXED: Now Config/Tree/Inspector sit side-by-side */
-  height: 87.5vh;
-  width: 100vw;
-  overflow: hidden;
-  background: var(--master-bg);
-}
+button, select { cursor: pointer; }
 
-.ffig-bottom-container {
-  display: flex;
-  flex-direction: row; /* FIXED: Now Speed/Jobs/ETA sit side-by-side */
-  height: 5vh;
-  width: 100vw;
-  overflow: hidden;
-  background: var(--bottom-bg);
-}
-
-.ffig-header-container > div {
-  flex: 1;
-}
-.ffig-main-container-left {
-  display: flex;
-  flex-direction: column;
-  padding: 0px;
-}
-
-.ffig-main-container-mid {
-  flex: 1; 
-  display: flex;
-  flex-direction: column;
-  padding: 0px;
-}
-
-.ffig-main-container-right {
-  display: flex;
-  flex-direction: column;
-  padding: 0;
-}
-/* =========================================
-   VS CODE RESIZER BARS
-   ========================================= */
-
-.resizer {
-  width: 4px; /* The thickness of the border */
-  background-color: var(--ghost-text);
-  cursor: col-resize; /* Turns the mouse into a drag arrow */
-  transition: background-color 0.2s ease;
-  z-index: 10;
-}
-
-/* Lights up when hovered or actively being dragged */
-.resizer:hover,
-.resizer:active {
-  filter: brightness(1.3); 
-}
-
-/* =========================================
-   TACTICAL SCROLLBAR OVERRIDE
-   ========================================= */
-
-::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
-::-webkit-scrollbar-track {
-  background: var(--master-bg);
-}
-::-webkit-scrollbar-thumb {
-  background: var(--ghost-text); 
-  border-radius: 4px;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: var(--helper-text);
-}
-
-/* =========================================
-   INTERACTIVE EFFECTS (Hover, Press, Focus)
-   ========================================= */
-
-/* 1. SEAMLESS TRANSITIONS & BORDER KILLER */
-button, select, input, .DropDownButton span {
-  transition: all 0.15s ease-in-out;
-  outline: none; /* THIS KILLS THE UGLY DEFAULT BROWSER BORDERS */
-}
-
-/* Ensure buttons and dropdowns show the hand cursor */
-button, select {
-  cursor: pointer; 
-}
-
-/* 2. THE HOLY 4 (File, Edit, Options, Help) */
-.DropDownButton:hover span {
-  color: var(--helper-text); /* Lights up hacker green */
-}
-.DropDownButton:active span {
-  transform: scale(0.90); /* Physical push-in effect */
-  display: inline-block;  /* Required for scale to work on text */
-}
-
-/* 3. URL BAR FOCUS EFFECT */
-#UrlBarInputField:focus {
-  background: #151515; /* Subtly brightens the background when typing */
-  color: var(--helper-text); /* Text turns green when active */
-}
-
-/* 4. GET/POST DROPDOWN */
-#GET-POST:hover {
-  filter: brightness(1.3); /* Highlights the text slightly */
-}
-
-
-/* 5. SECONDARY BUTTONS (Import & Export) */
-#import-config:hover, 
-#Fuzz-export-button:hover {
-  background: rgba(255, 255, 255, 0.05); /* Slight tactical background glow */
-  color: var(--helper-text);
-}
-#import-config:active, 
-#Fuzz-export-button:active {
-  transform: scale(0.96); /* Physical click depression */
-}
-
-/* 6. THE LAUNCH BUTTON (Needs to feel aggressive) */
-#Fuzz-Launch-Button:hover {
-  filter: brightness(1.2); /* Makes your launch background pop */
-}
-#Fuzz-Launch-Button:active {
-  transform: scale(0.94); /* Heavy physical press effect */
-}
-.DropDownButton span, 
-button, 
+/* The toolkit draws its own white box for a select unless told not to, so
+   the box is ours and the arrow is two small gradients. */
 select {
-  user-select: none;
-  -webkit-user-select: none; /* Safari/macOS fallback */
+  -webkit-appearance: none;
+  appearance: none;
+  padding-right: 26px !important;
+  background-color: var(--field-bg);
+  background-image:
+    linear-gradient(45deg, transparent 50%, var(--dim) 50%),
+    linear-gradient(135deg, var(--dim) 50%, transparent 50%);
+  background-position: calc(100% - 14px) 50%, calc(100% - 9px) 50%;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
 }
-.ffig-main-container-top-header-container {
-  display: flex;           /* 1. Turns the Flexbox engine ON */
-  justify-content: center; /* 2. Centers the text horizontally */
-  align-items: center;     /* 3. Centers the text vertically */
-  width: 100%;             /* 4. Ensures the wrapper spans the whole panel */
-  height: 4%;
-  background: var(--helper-text);
-  flex-shrink: 0;
+select option {
+  background: var(--master-bg);
+  color: var(--master-text);
 }
 
-.ffig-main-container-top-header {
-  user-select: none;
-  -webkit-user-select: none;
-  /* Removed flex: 1 so it shrink-wraps the text and sits perfectly dead-center */
-  font-weight: bold;       /* Optional: Makes the panel headers pop a bit more */
-  color: var(--bottom-bg); /* Optional: Themes them hacker green */
-  font-size: 19px;
+code {
+  font: 12.5px var(--mono);
+  color: var(--dim);
 }
-/* =========================================
-   VS CODE ACCORDION CONFIG PANEL
-   ========================================= */
 
-.config-accordion {
+.dim { color: var(--dim); }
+
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--master-text) 22%, transparent);
+  border-radius: 5px;
+  border: 2px solid var(--master-bg);
+}
+::-webkit-scrollbar-thumb:hover { background: color-mix(in srgb, var(--master-text) 40%, transparent); }
+
+/* ------------------------------------------------------------- menu bar */
+
+.menubar {
+  display: flex;
+  flex: none;
+  height: 28px;
+  padding: 0 4px;
+  background: var(--helper-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.menu-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.menu-item.top { padding: 0 10px; }
+.menu-item.top:hover { background: var(--hover); color: var(--accent); }
+
+.menu-item.sub {
+  justify-content: space-between;
+  gap: 24px;
+  padding: 6px 12px;
+}
+.menu-item.sub:hover { background: var(--accent); color: var(--master-bg); }
+.menu-item.sub:hover > .menu-list { color: var(--master-text); }
+
+.menu-list {
+  position: absolute;
+  z-index: 100;
+  display: none;
+  flex-direction: column;
+  min-width: 190px;
+  padding: 4px 0;
+  background: var(--header-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.menu-list.drop { top: 100%; left: 0; }
+.menu-list.side { top: -5px; left: 100%; }
+.menu-item:hover > .menu-list { display: flex; }
+
+/* -------------------------------------------------------------- toolbar */
+
+.toolbar {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--header-bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.toolbar .method,
+.toolbar .url {
+  height: 34px;
+  background-color: var(--master-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.toolbar .method {
+  padding: 0 10px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.toolbar .url {
+  flex: 1;
+  min-width: 0;
+  padding: 0 12px;
+  font: 15.5px var(--mono);
+}
+.toolbar .url::placeholder { color: var(--ghost-text); }
+.toolbar .url:focus, .toolbar .method:focus { border-color: var(--accent); }
+
+.launch {
+  height: 34px;
+  min-width: 96px;
+  padding: 0 22px;
+  background: var(--launch-bg);
+  color: #fff;
+  font-weight: 600;
+  border: none;
+  border-radius: 6px;
+}
+.launch:hover { filter: brightness(1.12); }
+.launch:active { transform: translateY(1px); }
+.launch.stop {
+  background: transparent;
+  color: var(--status-4xx);
+  box-shadow: inset 0 0 0 1px var(--status-4xx);
+}
+
+.notice {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.notice.error { background: color-mix(in srgb, var(--status-4xx) 16%, var(--master-bg)); }
+.notice.info { background: color-mix(in srgb, var(--accent) 14%, var(--master-bg)); }
+.notice span { user-select: text; -webkit-user-select: text; }
+.notice button { background: none; border: none; color: var(--dim); }
+
+/* ---------------------------------------------------------------- panes */
+
+.panes {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.pane {
   display: flex;
   flex-direction: column;
-  width: 100%;
-  flex: 1;
+  flex: none;
+  min-width: 0;
   overflow-y: auto;
 }
+.pane.results { flex: 1; overflow: hidden; }
 
-.config-accordion-header {
+.pane-title {
+  flex: none;
+  padding: 9px 14px;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--dim);
+  border-bottom: 1px solid var(--border);
+}
+
+.resizer {
+  flex: none;
+  width: 5px;
+  margin: 0 -2px;
+  z-index: 5;
+  cursor: col-resize;
+  background: linear-gradient(to right, transparent 2px, var(--border) 2px, var(--border) 3px, transparent 3px);
+}
+.resizer:hover, .resizer:active {
+  background: linear-gradient(to right, transparent 1px, var(--accent) 1px, var(--accent) 4px, transparent 4px);
+}
+
+.empty {
+  margin: auto;
+  padding: 32px;
+  max-width: 340px;
+  text-align: center;
+  color: var(--dim);
+}
+
+/* --------------------------------------------------------------- config */
+
+.section { border-bottom: 1px solid var(--border); }
+
+.section-head {
   display: flex;
   align-items: center;
-  justify-content: space-between; /* THIS PUSHES THE ARROW TO THE FAR RIGHT */
-  padding: 10px 20px;
-  cursor: pointer;
-  user-select: none;
-  -webkit-user-select: none;
-  font-size: 19px;
-  color: var(--master-text);
-  border-bottom: 1px solid var(--ghost-text);
-  transition: background 0.15s ease;
+  gap: 6px;
+  width: 100%;
+  padding: 9px 12px;
+  background: none;
+  border: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  text-align: left;
+  color: var(--dim);
 }
-.config-accordion-header:hover {
-  background: rgba(255, 255, 255, 0.05); /* Slight brightening on hover */
-}
-.config-accordion-header span:last-child {
-  font-family: monospace;
-  font-size: 17px;
-}
-.config-accordion-header span {
-  font-family: arial;
-}
+.section-head:hover { background: var(--hover); color: var(--master-text); }
+.section.open > .section-head { color: var(--master-text); }
 
-.config-input-group {
+.section-chevron, .tree-chevron {
+  display: inline-block;
+  width: 12px;
+  text-align: center;
+  font-size: 16.5px;
+  line-height: 1;
+  transition: transform 0.12s;
+}
+.section.open .section-chevron, .tree-chevron.open { transform: rotate(90deg); }
+
+.section-body {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 12px;
+  padding: 4px 14px 16px;
 }
 
-.config-input-group label {
-  font-size: 17px;
-  color: var(--ghost-text);
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
 }
 
-.config-checkbox-group {
+.field-label {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  color: var(--dim);
+  font-size: 13.5px;
+}
+
+.field-hint {
+  color: var(--dim);
+  font-size: 13px;
+}
+
+.field input, .field select, .field textarea, .search {
+  width: 100%;
+  padding: 6px 8px;
+  background-color: var(--field-bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+.field textarea {
+  resize: vertical;
+  font: 13.5px var(--mono);
+}
+.field input:focus, .field select:focus, .field textarea:focus, .search:focus { border-color: var(--accent); }
+.field input:disabled { opacity: 0.4; cursor: not-allowed; }
+.field input::placeholder, .field textarea::placeholder, .search::placeholder { color: var(--ghost-text); }
+
+.row { display: flex; gap: 10px; }
+
+.check {
   display: flex;
   align-items: center;
   gap: 8px;
   cursor: pointer;
-  font-size: 17px;
-  color: var(--ghost-text);
+}
+.check input { accent-color: var(--accent); cursor: pointer; }
+.check code { margin-left: auto; }
+
+.caution {
+  padding: 7px 9px;
+  font-size: 13.5px;
+  border-radius: 5px;
+  border-left: 3px solid var(--status-3xx);
+  background: color-mix(in srgb, var(--status-3xx) 12%, transparent);
 }
 
-.config-checkbox-group input[type="checkbox"] {
-  cursor: pointer;
-  accent-color: var(--helper-text); /* Themes the checkmark if the browser allows it */
-}
-
-/* Specific styling for the inner panel inputs */
-.config-text-input, 
-.config-select-input {
-  width: 100%;
-  background: var(--header-bg);
-  color: var(--master-text);
-  border: 1px solid var(--ghost-text);
-  border-radius: 3px;
-  padding: 6px;
-  font-size: 17px;
-  -webkit-appearance: none;
-  -moz-appearance: none;
-  appearance: none;
-}
-
-/* This is the magic that grays out the proxy input when the checkbox is unchecked */
-.config-text-input:disabled {
-  opacity: 0.3;
-  cursor: not-allowed;
-}
-
-.config-text-input:focus, 
-.config-select-input:focus {
-  border-color: var(--helper-text);
-}
-
-.config-accordion-wrapper {
-  display: grid;
-  grid-template-rows: 0fr;
-  opacity: 0;
-  visibility: hidden; /* Prevents clicking/tabbing when closed */
-  background: rgba(0, 0, 0, 0.15);
-  /* The delay on visibility ensures it waits for the slide animation to finish before disappearing */
-  transition: grid-template-rows 0.2s ease-out, opacity 0.2s ease-out, visibility 0s 0.2s; 
-}
-
-.config-accordion-wrapper.open {
-  grid-template-rows: 1fr;
-  opacity: 1;
-  visibility: visible;
-  transition: grid-template-rows 0.2s ease-out, opacity 0.2s ease-out, visibility 0s 0s;
-}
-
-/* 2. The Content container inside the wrapper */
-.config-accordion-content {
-  overflow: hidden; /* Required for the grid trick to work */
-  display: flex;
-  flex-direction: column;
-  gap: 15px;
-  padding: 0 20px; /* Zero vertical padding when closed so it collapses to exactly 0 pixels */
-  transition: padding 0.2s ease-out;
-}
-
-.config-accordion-wrapper.open .config-accordion-content {
-  padding: 12px 20px; /* Restores the padding smoothly as it opens */
-}
-
-/* 3. The rotating arrow logic */
-.accordion-arrow {
-  display: inline-block;
-  transition: transform 0.2s ease-in-out;
-  font-family: monospace;
-}
-
-.accordion-arrow.open {
-  transform: rotate(90deg); /* Physically spins the arrow facing down */
-}
-
-/* 4. Checkbox label transition */
-.config-checkbox-group label {
-  transition: color 0.15s ease-in-out;
-}
-
-.config-checkbox-group.active label {
-  color: var(--master-text);
-}
-/* =========================================
-   DESKTOP CASCADING MENUS (THE HOLY 4)
-   ========================================= */
-
-.desktop-menu-item {
-  position: relative;
-  cursor: pointer;
-  user-select: none;
-  -webkit-user-select: none;
-  font-size: 14px;
-}
-
-/* The top row (File, Edit, Options, Help) */
-.desktop-menu-item.top-level {
-  padding: 0 2px;
-  height: 100%;
+.wordlist {
   display: flex;
   align-items: center;
-  color: var(--master-text);
-  transition: background 0.1s, color 0.1s;
-  font-size: 16px;
+  gap: 6px;
+  padding: 3px 3px 3px 9px;
+  background: var(--field-bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+.wordlist-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.field .wordlist-keyword {
+  width: 64px;
+  padding: 3px 6px;
+  font: 13.5px var(--mono);
+  color: var(--accent);
+  background: var(--master-bg);
 }
 
-.desktop-menu-item.top-level:hover {
-  background: var(--header-bg);
-  color: var(--helper-text);
+.btn {
+  padding: 6px 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: 5px;
 }
+.btn:hover:not(:disabled) { background: var(--hover); border-color: var(--accent); }
+.btn:disabled { opacity: 0.4; cursor: not-allowed; }
 
-/* The items inside the dropdowns */
-.desktop-menu-item.sub-level {
-  padding: 10px 15px;
-  color: var(--master-text);
+.icon-btn {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  background: none;
+  border: none;
+  border-radius: 4px;
+  color: var(--dim);
+}
+.icon-btn:hover { background: var(--hover); color: var(--master-text); }
+
+/* -------------------------------------------------------------- results */
+
+.results-bar {
   display: flex;
-  justify-content: space-between;
-  white-space: nowrap; /* Prevents text from wrapping to a new line */
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border);
 }
 
-.desktop-menu-item.sub-level:hover {
-  background: var(--helper-text);
-  color: var(--bottom-bg); /* Inverts the text color when highlighted */
+.tabs { display: flex; height: 100%; }
+.tabs button {
+  padding: 0 12px;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--dim);
+  font-weight: 600;
+}
+.tabs button:hover { color: var(--master-text); }
+.tabs button.active { color: var(--master-text); border-bottom-color: var(--accent); }
+
+.search { width: 220px; padding: 4px 8px; }
+.spacer { flex: 1; }
+
+.chip {
+  padding: 2px 9px;
+  font-size: 13.5px;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+  border: 1px solid transparent;
+  border-radius: 999px;
+}
+.chip.off {
+  background: none;
+  border-color: var(--border);
+  opacity: 0.55;
+  text-decoration: line-through;
 }
 
-/* The actual box that holds the lists */
-.desktop-submenu {
+.s-2xx { color: var(--status-2xx); }
+.s-3xx { color: var(--status-3xx); }
+.s-4xx { color: var(--status-4xx); }
+.s-5xx { color: var(--status-5xx); }
+.s-none { color: var(--ghost-text); }
+
+.tree-scroller {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  outline: none;
+  padding: 6px 0;
+}
+
+.tree-canvas { position: relative; min-width: max-content; }
+
+.tree-row {
   position: absolute;
-  background: var(--header-bg);
-  border: 1px solid var(--ghost-text);
-  display: flex;
-  flex-direction: column;
-  min-width: 250px;
-  z-index: 9999; /* Forces the menu above everything else in the app */
-  
-  /* Pure CSS Hover Engine */
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  /* Adds a tiny 0.15s delay before closing so you don't lose the menu if your mouse slips */
-  transition: opacity 0.15s ease, visibility 0s 0.15s; 
-}
-
-/* Shows the box when the parent is hovered */
-.desktop-menu-item:hover > .desktop-submenu {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-  transition: opacity 0.15s ease, visibility 0s 0s;
-}
-
-/* Top-level menus drop straight down */
-.desktop-submenu.dropdown {
-  top: 100%;
-  left: 0;
-}
-
-/* Nested sub-menus branch out exactly to the right */
-.desktop-submenu.side-menu {
-  top: -1px; /* Perfectly aligns the top borders */
-  left: 100%; /* Shoves it exactly 100% to the right of its parent */
-}
-/* =========================================
-   NATIVE OVERLAY MODALS
-   ========================================= */
-
-.ffig-modal-overlay {
-  position: fixed;
   top: 0;
   left: 0;
-  width: 100vw;
-  height: 100vh;
-  background: rgba(0, 0, 0, 0.6); /* Dims the background */
+  right: 0;
   display: flex;
-  justify-content: center;
   align-items: center;
-  z-index: 100000; /* Forces it over absolutely everything */
+  height: 26px;
+  padding: 0 14px 0 8px;
+  font: 14.5px var(--mono);
+  white-space: nowrap;
+  cursor: default;
+}
+.tree-row:hover { background: var(--hover); }
+.tree-row.selected { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+.tree-row.ghost .tree-name { color: var(--dim); }
+
+/* One per level of nesting: a thin vertical line the row hangs from. */
+.tree-guide {
+  flex: none;
+  align-self: stretch;
+  width: 18px;
+  margin-left: 6px;
+  border-left: 1px solid color-mix(in srgb, var(--master-text) 22%, transparent);
 }
 
-.ffig-modal-container {
-  width: 600px;
-  max-height: 150vh;
-  background: var(--master-bg);
-  border: 1px solid var(--ghost-text);
+.tree-chevron {
+  flex: none;
+  width: 18px;
+  color: var(--dim);
+}
+.tree-chevron.dir { cursor: pointer; }
+.tree-chevron.dir:hover { color: var(--accent); }
+
+.tree-status {
+  flex: none;
+  width: 34px;
+  margin-right: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: center;
   border-radius: 4px;
+  background: color-mix(in srgb, currentColor 13%, transparent);
+}
+.tree-status.s-none { background: none; }
+
+.tree-slash, .tree-count { color: var(--dim); }
+.tree-count {
+  margin-left: 8px;
+  padding: 0 6px;
+  font-size: 12.5px;
+  border-radius: 999px;
+  background: var(--hover);
+}
+.tree-size {
+  margin-left: auto;
+  padding-left: 24px;
+  color: var(--dim);
+  font-size: 13.5px;
+}
+
+.log {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.8);
+  padding: 10px 14px;
+  font: 13.5px/1.6 var(--mono);
 }
+.log-line { white-space: pre-wrap; word-break: break-all; }
 
-.ffig-modal-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 10px 15px;
-  background: var(--header-bg);
-  border-bottom: 1px solid var(--ghost-text);
-  color: var(--master-text);
-  font-weight: bold;
-  font-size: 17px;
-}
+/* ------------------------------------------------------------ inspector */
 
-.ffig-modal-close {
-  background: transparent;
-  border: none;
-  color: var(--ghost-text);
-  font-size: 17px;
-  cursor: pointer;
-}
-
-.ffig-modal-close:hover {
-  color: var(--status-4xx); /* Lights up red */
-}
-
-.ffig-modal-list {
+.inspector {
   display: flex;
   flex-direction: column;
-  overflow-y: auto;
-  padding: 5px;
+  gap: 8px;
+  padding: 14px;
 }
-
-.ffig-modal-empty {
-  padding: 20px;
-  text-align: center;
-  color: var(--ghost-text);
-  font-style: italic;
-}
-
-.ffig-modal-list-item {
-  display: flex;
-  flex-direction: column;
-  padding: 8px 12px;
-  cursor: pointer;
-  border-radius: 3px;
-  transition: background 0.1s;
-}
-
-.ffig-modal-list-item:hover {
-  background: rgba(255, 0, 0, 0.15); /* Tactical red deletion hover */
-}
-
-.ffig-modal-list-item:hover .file-name {
-  text-decoration: line-through;
-  color: var(--status-4xx);
-}
-
-.file-name {
-  color: var(--master-text);
-  font-size: 17px;
-  font-weight: bold;
-  margin-bottom: 2px;
-}
-
-.file-path {
-  color: var(--ghost-text);
-  font-size: 17px;
-  font-family: arial;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis; /* Cuts off long paths cleanly */
-}
-.tree-node-wrapper {
-  font-family: monospace;
-  font-size: 17px;
-  margin-top: 2px;
-}
-
-.tree-node-row {
-  display: flex;
-  align-items: center;
-  white-space: nowrap;
-}
-
-.tree-node-pipes {
-  color: var(--ghost-text);
-  white-space: pre;
-}
-
-.tree-node-branch {
-  color: var(--ghost-text);
-  white-space: pre;
-  margin-right: 4px;
-}
-
-.tree-node-arrow {
-  display: inline-block;
-  width: 20px;
-  text-align: center;
-  color: var(--ghost-text);
-  user-select: none;
-}
-
-.tree-node-arrow.clickable {
-  cursor: pointer;
-}
-
-.tree-node-arrow.clickable:hover {
-  color: var(--helper-text);
-}
-
-.tree-node-text {
-  cursor: pointer;
-  padding: 2px 6px;
-  border-radius: 3px;
-  transition: background 0.1s;
-}
-
-.tree-node-text.selected {
-  background: rgba(255, 255, 255, 0.1);
-}
-
-.tree-node-children-container {
-  display: flex;
-  flex-direction: column;
-}
-
-/* --- INSPECTOR --- */
-.inspector-card {
-  background: rgba(0, 0, 0, 0.15);
-  padding: 15px;
-  border-radius: 5px;
-  border: 1px solid var(--ghost-text);
-}
-
-.inspector-label {
-  color: var(--ghost-text);
-  font-size: 15px;
-  font-family: arial;
-  margin-bottom: 5px;
-}
-
-.inspector-label.mt {
-  margin-top: 15px;
-}
-
-.inspector-value {
-  color: var(--master-text);
-  font-family: arial;
-  font-size: 17px;
+.inspector-path {
+  font: 14.5px var(--mono);
   word-break: break-all;
 }
-
-.inspector-value.status {
-  font-weight: bold;
+.inspector dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 12px;
+  margin: 6px 0 10px;
 }
+.inspector dt { color: var(--dim); }
+.inspector dd { min-width: 0; word-break: break-all; }
 
-.inspector-btn {
-  width: 100%;
-  padding: 10px;
-  background: transparent;
-  color: var(--master-text);
-  border: 1px solid var(--ghost-text);
-  border-radius: 3px;
-  cursor: pointer;
-  font-family: arial;
-  font-size: 15px;
-  transition: all 0.15s ease;
-}
+/* ----------------------------------------------------------- status bar */
 
-.inspector-btn:hover {
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--helper-text);
-}
-
-.inspector-btn:active {
-  transform: scale(0.98);
-}
-
-/* --- FOOTER PROGRESS BAR --- */
-.telemetry-footer-stats {
+.statusbar {
   display: flex;
+  flex: none;
   align-items: center;
-  padding-left: 20px;
-  gap: 20px;
-  width: 25%;
+  gap: 18px;
+  height: 30px;
+  padding: 0 12px;
+  font-size: 13.5px;
+  background: var(--bottom-bg);
+  border-top: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}
+.stat { color: var(--dim); white-space: nowrap; }
+.stat b { color: var(--master-text); font-weight: 600; }
+.stat.warn b { color: var(--status-4xx); }
+
+.state { font-weight: 600; min-width: 62px; }
+.state-idle { color: var(--dim); }
+.state-running { color: var(--accent); }
+.state-done { color: var(--status-2xx); }
+.state-stopped { color: var(--status-3xx); }
+.state-failed { color: var(--status-4xx); }
+
+.progress {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.progress-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--master-text) 12%, transparent);
+}
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.15s linear;
 }
 
-.telemetry-footer-bar-container {
+/* --------------------------------------------------------------- modals */
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
   display: flex;
   align-items: center;
   justify-content: center;
-  flex: 1;
-  gap: 15px;
+  background: rgba(0, 0, 0, 0.55);
 }
-
-.telemetry-footer-eta {
+.modal {
   display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  padding-right: 20px;
-  width: 30%;
+  flex-direction: column;
+  gap: 12px;
+  width: 380px;
+  padding: 20px;
+  background: var(--master-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.5);
 }
-
-.telemetry-text-brand {
-  color: var(--helper-text);
-  font-weight: bold;
-  font-family: arial;
-  font-size: 17px;
+.modal h2 { font-size: 17.5px; }
+.modal .btn { align-self: flex-end; }
+.keys {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 16px;
 }
-
-.telemetry-text-speed {
-  color: var(--helper-text);
-  font-family: arial;
-  font-size: 17px;
-}
-
-.telemetry-text-muted {
-  color: var(--ghost-text);
-  font-family: arial;
-  font-size: 17px;
-}
-
-.progress-bar-bg {
-  width: 60%;
-  height: 10px;
-  background: var(--header-bg);
-  border-radius: 4px;
-  overflow: hidden;
-}
-
-.progress-bar-fill {
-  height: 100%;
-  background: var(--helper-text);
-  transition: width 0.2s ease-out;
-}
+.keys dt { font: 13.5px var(--mono); color: var(--accent); }

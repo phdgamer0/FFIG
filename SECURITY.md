@@ -39,7 +39,7 @@ Some of what FFIG does is deliberate but would be a bug in a browser.
 
 **Redirects stay on the target host.** With `-r`, a `Location` pointing at another host is followed as a path on the original host. FFIG does not carry your headers to third parties.
 
-**Failed requests are dropped quietly.** A request that fails four times is abandoned and there is currently no counter for it. On an unstable target, a clean-looking result set can be incomplete.
+**Failed requests are dropped, and counted.** A request that fails four times is abandoned. The command line prints how many were lost when the scan ends, and the desktop app shows the count in its status bar. If that number is not zero, the result set is incomplete.
 
 **The key in `benchmarks/benchmark_functions/` is public.** `cert.pem` and `key.pem` exist so the local benchmark servers can speak HTTPS. The private key is in a public repository. Never use that pair for anything else.
 

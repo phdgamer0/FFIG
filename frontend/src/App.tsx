@@ -1,1010 +1,790 @@
-import React, { useState, useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { open as openBrowser } from '@tauri-apps/plugin-shell';
 import { writeTextFile, writeFile } from '@tauri-apps/plugin-fs';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import * as htmlToImage from 'html-to-image';
-import { jsPDF } from 'jspdf';
-import JSZip from 'jszip';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 
 import { THEMES } from './theme';
-import { type DropDownElements, getTopMenus } from './ddmenu.tsx';
-import './App.css';
+import { Menu, type MenuItem } from './ddmenu';
+import { TreeView } from './TreeView';
+import { store, statusClass, formatSize, STATUS_CLASSES, type Filter, type StatusClass, type TNode } from './store';
+import { buildExport, exportExtension, EXPORT_FORMATS, type ExportFormat } from './exporters';
 
-export interface InspectorData {
+const REPO_URL = 'https://github.com/phdgamer0/FFIG';
+
+// ---------------------------------------------------------------- settings
+
+interface Wordlist {
   path: string;
-  status: number;
-  size: number;
+  name: string;
+  keyword: string;
 }
 
-// --- NEW: MEMORY-CACHED VISUAL TREE COMPONENT ---
-// React.memo absolutely destroys rendering lag by freezing nodes that haven't changed.
-// --- NEW: ASCII TREE CACHE ENGINE ---
-const FuzzTreeNode = React.memo(({
-  node,
-  currentPath = '',
-  onSelect,
-  selectedPath,
-  isLast = false,
-  isRoot = true,
-  depthPrefixes = []
-}: {
-  node: any;
-  currentPath?: string;
-  onSelect: (data: InspectorData) => void;
-  selectedPath: string;
-  isLast?: boolean;
-  isRoot?: boolean;
-  depthPrefixes?: boolean[];
-}) => {
-  const [isOpen, setIsOpen] = useState(true);
-  const hasChildren = node.children && node.children.length > 0;
+type Protocol = 'h1' | 'pipeline' | 'h2';
 
-  const nodePath = node.name === 'root' ? '' : `${currentPath}/${node.name}`;
-  const displayPath = nodePath === '' ? '/' : `${nodePath}/`;
+interface Settings {
+  url: string;
+  method: string;
+  mode: string;
+  wordlists: Wordlist[];
+  headers: string; // one per line
+  data: string;
+  connections: string;
+  timeout: string;
+  protocol: Protocol;
+  depth: string;
+  followRedirects: boolean;
+  proxy: string;
+  mutator: string;
+  autoFilter: boolean;
+  matchCodes: string;
+  filterCodes: string;
+  matchSizes: string;
+  filterSizes: string;
+  recursion: boolean;
+  recursionDepth: string;
+}
 
-  const getStatusColor = (status: number) => {
-    if (status === 0) return 'var(--ghost-text)';
-    if (status >= 200 && status < 300) return 'var(--status-2xx)';
-    if (status >= 300 && status < 400) return 'var(--status-3xx)';
-    if (status >= 400) return 'var(--status-4xx)';
-    return 'var(--master-text)';
-  };
-
-  const isSelected = selectedPath === displayPath;
-
-  // Calculates whether to draw an empty space or a hard pipe '|' based on parent paths
-  const pipes = depthPrefixes.map((isLastLayer, i) => (
-    <span key={i} className="tree-node-pipes">
-      {isLastLayer ? '    ' : '│   '}
-    </span>
-  ));
-
-  const branch = isRoot ? null : (
-    <span className="tree-node-branch">
-      {isLast ? '└──' : '├──'}
-    </span>
-  );
-
-  return (
-    <div className="tree-node-wrapper">
-      <div className="tree-node-row">
-        {pipes}
-        {branch}
-
-        <span
-          onClick={() => hasChildren && setIsOpen(!isOpen)}
-          className={`tree-node-arrow ${hasChildren ? 'clickable' : ''}`}
-        >
-          {hasChildren ? (isOpen ? '▼' : '▶') : ' '}
-        </span>
-
-        <span
-          onClick={() => onSelect({ path: displayPath, status: node.status, size: node.size })}
-          className={`tree-node-text ${isSelected ? 'selected' : ''}`}
-          style={{ color: getStatusColor(node.status), fontWeight: node.is_hit ? 'bold' : 'normal' }}
-        >
-          {node.status !== 0 ? `[${node.status}] ` : `[-] `}
-          {node.name === 'root' ? '/' : `${node.name}${hasChildren ? '/' : ''}`}
-          {node.status === 0 && ' (Ghost)'}
-        </span>
-      </div>
-
-      {hasChildren && isOpen && (
-        <div className="tree-node-children-container">
-          {node.children.map((child: any, idx: number) => (
-            <FuzzTreeNode
-              key={idx}
-              node={child}
-              currentPath={nodePath}
-              onSelect={onSelect}
-              selectedPath={selectedPath}
-              isLast={idx === node.children.length - 1}
-              isRoot={false}
-              depthPrefixes={isRoot ? [] : [...depthPrefixes, isLast]}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}, (prevProps, nextProps) => {
-  const nodePath = prevProps.node.name === 'root' ? '' : `${prevProps.currentPath}/${prevProps.node.name}`;
-  const displayPath = nodePath === '' ? '/' : `${nodePath}/`;
-  // MAGICAL LAG-FIX Unfreeze this entire node branch if the user clicks anywhere inside of it
-  if (prevProps.selectedPath.startsWith(displayPath) || nextProps.selectedPath.startsWith(displayPath)) return false;
-  return prevProps.node === nextProps.node;
-});
-
-
-const RecursiveMenu = ({ item, isTopLevel }: { item: DropDownElements, isTopLevel?: boolean }) => {
-  const handleClick = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (item.Functions?.OnClickFunction) {
-      item.Functions.OnClickFunction();
-    }
-  };
-  return (
-    <div className={`desktop-menu-item ${isTopLevel ? 'top-level' : 'sub-level'}`} onClick={handleClick}>
-      <span>{item.name}</span>
-      {item.elements && item.elements.length > 0 && (
-        <div className={`desktop-submenu ${isTopLevel ? 'dropdown' : 'side-menu'}`}>
-          {item.elements.map((child, idx) => <RecursiveMenu key={idx} item={child} />)}
-        </div>
-      )}
-    </div>
-  );
+const DEFAULTS: Settings = {
+  url: '', method: 'GET', mode: 'clusterbomb', wordlists: [], headers: '', data: '',
+  connections: '', timeout: '', protocol: 'h1', depth: '', followRedirects: false, proxy: '',
+  mutator: '', autoFilter: true, matchCodes: '', filterCodes: '', matchSizes: '', filterSizes: '',
+  recursion: false, recursionDepth: '',
 };
 
+function loadJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? { ...fallback, ...JSON.parse(raw) } : fallback;
+  } catch {
+    return fallback;
+  }
+}
 
-export default function FFIGCommandCenter() {
-  const [activeThemeKey, setActiveThemeKey] = useState<string>('AiSlop');
-  const activeTheme = THEMES[activeThemeKey] || THEMES.AiSlop;
-  const [wordlists, setWordlists] = useState<{ path: string, tag: string, name: string }[]>([]);
-  const [showRemoveModal, setShowRemoveModal] = useState(false);
+function saveJson(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // Storage can be unavailable; settings then just don't persist.
+  }
+}
 
-  const toggleFullscreen = async () => {
-    const appWindow = getCurrentWindow();
-    const isFs = await appWindow.isFullscreen();
-    await appWindow.setFullscreen(!isFs);
+function headerLines(s: Settings): string[] {
+  return s.headers.split('\n').map((h) => h.trim()).filter(Boolean);
+}
+
+function buildArgs(s: Settings): string[] {
+  const args = ['-u', s.url.trim()];
+  for (const w of s.wordlists) args.push('-w', `${w.path}:${w.keyword}`);
+  args.push('-m', s.mode, '-X', s.method);
+  for (const h of headerLines(s)) args.push('-H', h);
+  if (s.data) args.push('-d', s.data);
+  if (s.connections) args.push('-t', s.connections);
+  if (s.timeout) args.push('-T', s.timeout);
+  if (s.protocol === 'h2') args.push('-2');
+  if (s.protocol === 'pipeline') args.push('-p', s.depth || '16');
+  else if (s.protocol === 'h2' && s.depth) args.push('-p', s.depth);
+  if (s.followRedirects) args.push('-r');
+  if (s.proxy.trim()) args.push('-x', s.proxy.trim());
+  if (s.mutator.trim()) args.push('-M', s.mutator.trim());
+  if (!s.autoFilter) args.push('-A');
+  if (s.matchCodes.trim()) args.push('-c', s.matchCodes.trim());
+  if (s.filterCodes.trim()) args.push('-f', s.filterCodes.trim());
+  if (s.matchSizes.trim()) args.push('-S', s.matchSizes.trim());
+  if (s.filterSizes.trim()) args.push('-F', s.filterSizes.trim());
+  if (s.recursion) {
+    args.push('-R');
+    if (s.recursionDepth) args.push('-D', s.recursionDepth);
+  }
+  args.push('-l');
+  return args;
+}
+
+const shellQuote = (a: string) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, `'\\''`)}'`);
+
+// Things that would make the engine refuse to start or scan nothing.
+function problems(s: Settings): string[] {
+  const out: string[] = [];
+  if (!s.url.trim()) out.push('Enter a target URL.');
+  else if (!/^https?:\/\//i.test(s.url.trim())) out.push('The URL has to start with http:// or https://.');
+  if (s.wordlists.length === 0) out.push('Add at least one wordlist.');
+  const keywords = s.wordlists.map((w) => w.keyword);
+  if (keywords.some((k) => !k)) out.push('Every wordlist needs a keyword.');
+  if (new Set(keywords).size !== keywords.length) out.push('Two wordlists share a keyword.');
+  const haystack = `${s.url}\n${s.headers}\n${s.data}`;
+  const unused = keywords.filter((k) => k && !haystack.includes(k));
+  if (unused.length) out.push(`${unused.join(', ')} does not appear in the URL, headers or data.`);
+  return out;
+}
+
+// Things that will run but may not do what the user expects.
+function cautions(s: Settings): string[] {
+  const out: string[] = [];
+  if (s.protocol === 'pipeline' && s.method !== 'GET' && s.method !== 'HEAD') {
+    out.push(`Pipelining re-sends unanswered requests, so a ${s.method} can reach the server twice.`);
+  }
+  if (s.protocol === 'h2' && s.proxy.trim()) out.push('HTTP/2 is not supported through a proxy; HTTP/1.1 will be used.');
+  return out;
+}
+
+function nextKeyword(taken: string[]): string {
+  if (!taken.includes('FUZZ')) return 'FUZZ';
+  for (let i = 2; ; i++) if (!taken.includes(`FUZ${i}`)) return `FUZ${i}`;
+}
+
+// ------------------------------------------------------------ small pieces
+
+function useStoreVersion() {
+  return useSyncExternalStore(store.subscribe, () => store.version);
+}
+
+function Section({ title, open, onToggle, children }: {
+  title: string; open: boolean; onToggle: () => void; children: ReactNode;
+}) {
+  return (
+    <div className={`section${open ? ' open' : ''}`}>
+      <button className="section-head" onClick={onToggle}>
+        <span className="section-chevron">›</span>
+        {title}
+      </button>
+      {open && <div className="section-body">{children}</div>}
+    </div>
+  );
+}
+
+function Field({ label, flag, hint, children }: {
+  label: string; flag?: string; hint?: string; children: ReactNode;
+}) {
+  return (
+    <label className="field">
+      <span className="field-label">
+        {label}
+        {flag && <code>{flag}</code>}
+      </span>
+      {children}
+      {hint && <span className="field-hint">{hint}</span>}
+    </label>
+  );
+}
+
+function Check({ label, flag, checked, onChange }: {
+  label: string; flag?: string; checked: boolean; onChange: (v: boolean) => void;
+}) {
+  return (
+    <label className="check">
+      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <span>{label}</span>
+      {flag && <code>{flag}</code>}
+    </label>
+  );
+}
+
+function formatElapsed(ms: number): string {
+  const total = Math.max(0, ms) / 1000;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const mm = String(m).padStart(2, '0');
+  const ss = s.toFixed(1).padStart(4, '0');
+  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+const STATE_LABEL = { idle: 'Ready', running: 'Scanning', done: 'Finished', stopped: 'Stopped', failed: 'Failed' };
+
+function StatusBar() {
+  useStoreVersion();
+  const { state, done, total, hits, dropped, startedAt, finishedAt, rps } = store.stats;
+  const [now, setNow] = useState(0);
+
+  // The clock is the only thing that moves between engine updates, and it
+  // re-renders this bar alone.
+  useEffect(() => {
+    if (state !== 'running') return;
+    const id = setInterval(() => setNow(performance.now()), 100);
+    return () => clearInterval(id);
+  }, [state]);
+
+  const elapsed = state === 'idle' ? 0 : (state === 'running' ? Math.max(now, startedAt) : finishedAt) - startedAt;
+  const fraction = total > 0 ? Math.min(1, done / total) : 0;
+  const eta = state === 'running' && rps > 0 && total > done ? formatElapsed(((total - done) / rps) * 1000) : null;
+
+  return (
+    <footer className="statusbar">
+      <span className={`state state-${state}`}>{STATE_LABEL[state]}</span>
+      <span className="stat"><b>{Math.round(rps).toLocaleString()}</b> req/s</span>
+      <div className="progress">
+        <div className="progress-track">
+          <div className="progress-fill" style={{ width: `${fraction * 100}%` }} />
+        </div>
+        <span className="stat">
+          {done.toLocaleString()} / {total.toLocaleString()}
+          {total > 0 && ` (${Math.floor(fraction * 100)}%)`}
+        </span>
+      </div>
+      <span className="stat"><b>{hits.toLocaleString()}</b> hits</span>
+      {dropped > 0 && (
+        <span className="stat warn" title="Requests abandoned after four failed attempts. The results may be incomplete.">
+          <b>{dropped.toLocaleString()}</b> failed
+        </span>
+      )}
+      <span className="stat">{formatElapsed(elapsed)}{eta && ` · ${eta} left`}</span>
+    </footer>
+  );
+}
+
+function LogView() {
+  const version = useStoreVersion();
+  const end = useRef<HTMLDivElement>(null);
+  useEffect(() => end.current?.scrollIntoView(), [version]);
+  return (
+    <div className="log">
+      {store.logs.length === 0 && <div className="empty">Nothing logged yet.</div>}
+      {store.logs.map((l, i) => <div key={i} className="log-line">{l}</div>)}
+      <div ref={end} />
+    </div>
+  );
+}
+
+function Inspector({ node, baseUrl, onNotice }: {
+  node: TNode | null; baseUrl: string; onNotice: (text: string) => void;
+}) {
+  useStoreVersion();
+  if (!node) return <div className="empty">Select a result to see its details.</div>;
+
+  let origin = '';
+  try {
+    origin = new URL(baseUrl.trim()).origin;
+  } catch {
+    // No usable URL yet; the buttons below are disabled.
+  }
+  const fullUrl = origin ? origin + node.path : '';
+  const cls = statusClass(node.status);
+  const copy = async (text: string) => {
+    await navigator.clipboard.writeText(text);
+    onNotice('Copied.');
   };
 
+  return (
+    <div className="inspector">
+      <div className="inspector-path">{node.path}</div>
+      <dl>
+        <dt>Status</dt>
+        <dd className={`s-${cls ?? 'none'}`}>
+          {node.hit ? node.status : 'Not requested directly'}
+        </dd>
+        {node.hit && (<><dt>Size</dt><dd>{formatSize(node.size)} <span className="dim">({node.size.toLocaleString()} bytes)</span></dd></>)}
+        {node.children.length > 0 && (<><dt>Contains</dt><dd>{node.children.length.toLocaleString()} entries</dd></>)}
+        {fullUrl && (<><dt>URL</dt><dd className="selectable">{fullUrl}</dd></>)}
+      </dl>
+      <button className="btn" disabled={!fullUrl} onClick={() => openBrowser(fullUrl).catch((e) => onNotice(String(e)))}>
+        Open in browser
+      </button>
+      <button className="btn" disabled={!fullUrl} onClick={() => copy(fullUrl)}>Copy URL</button>
+      <button className="btn" onClick={() => copy(node.path)}>Copy path</button>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------- the app
+
+export default function App() {
+  const [themeKey, setThemeKey] = useState(() => localStorage.getItem('ffig.theme') || 'AiSlop');
+  const theme = THEMES[themeKey] || THEMES.AiSlop;
+  const [cfg, setCfg] = useState<Settings>(() => loadJson('ffig.settings', DEFAULTS));
+  const [open, setOpen] = useState<Record<string, boolean>>(() =>
+    loadJson('ffig.sections', { target: true, speed: true }));
+  const [widths, setWidths] = useState(() => loadJson('ffig.widths', { left: 320, right: 280 }));
+  const [tab, setTab] = useState<'results' | 'log'>('results');
+  const [selected, setSelected] = useState<TNode | null>(null);
+  const [search, setSearch] = useState('');
+  const [hidden, setHidden] = useState<Set<StatusClass>>(new Set());
+  const [notice, setNotice] = useState<{ kind: 'error' | 'info'; text: string } | null>(null);
+  const [modal, setModal] = useState<'about' | 'keys' | null>(null);
+  const stopped = useRef(false);
+  const [zoom, setZoom] = useState(() => Number(localStorage.getItem('ffig.zoom')) || 1);
+
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
+    localStorage.setItem('ffig.zoom', String(zoom));
+    getCurrentWebview().setZoom(zoom).catch(() => {});
+  }, [zoom]);
+  const zoomBy = useCallback((step: number) =>
+    setZoom((z) => (step === 0 ? 1 : Math.min(2.5, Math.max(0.5, Math.round((z + step) * 10) / 10)))), []);
+
+  useStoreVersion();
+  const running = store.stats.state === 'running';
+
+  useEffect(() => saveJson('ffig.settings', cfg), [cfg]);
+  useEffect(() => saveJson('ffig.sections', open), [open]);
+  useEffect(() => saveJson('ffig.widths', widths), [widths]);
+  useEffect(() => localStorage.setItem('ffig.theme', themeKey), [themeKey]);
+
+  useEffect(() => {
+    if (!notice || notice.kind === 'error') return;
+    const id = setTimeout(() => setNotice(null), 2500);
+    return () => clearTimeout(id);
+  }, [notice]);
+
+  const set = <K extends keyof Settings>(key: K, value: Settings[K]) => setCfg((c) => ({ ...c, [key]: value }));
+  const toggleSection = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
+  const filter: Filter = useMemo(() => ({ text: search, hidden }), [search, hidden]);
+
+  // One listener for the whole life of the window.
+  useEffect(() => {
+    const un = listen<string>('fuzzer-batch', (e) => store.ingest(e.payload));
+    return () => {
+      un.then((f) => f());
+    };
+  }, []);
+
+  const start = useCallback(async (s: Settings) => {
+    if (store.stats.state === 'running') return;
+    const errors = problems(s);
+    if (errors.length) {
+      setNotice({ kind: 'error', text: errors.join(' ') });
+      return;
+    }
+    setNotice(null);
+    setSelected(null);
+    setTab('results');
+    stopped.current = false;
+    const args = buildArgs(s);
+    store.begin();
+    store.log(`$ ffig_core ${args.map(shellQuote).join(' ')}`);
+    try {
+      const code = await invoke<number>('run_fuzzer', { args });
+      if (stopped.current) store.finish('stopped');
+      else if (code === 0) store.finish('done');
+      else {
+        store.finish('failed');
+        setNotice({ kind: 'error', text: 'The engine exited with an error. The Log tab has the details.' });
+      }
+    } catch (e) {
+      store.log(String(e));
+      store.finish('failed');
+      setNotice({ kind: 'error', text: String(e) });
+    }
+  }, []);
+
+  const stop = useCallback(() => {
+    stopped.current = true;
+    invoke('stop_fuzzer');
+  }, []);
+
+  // Test hook, see autorun_config in src-tauri/src/lib.rs.
+  useEffect(() => {
+    invoke<string | null>('autorun_config').then(async (raw) => {
+      if (!raw) return;
+      const a = JSON.parse(raw);
+      const s: Settings = {
+        ...DEFAULTS, ...a.settings,
+        url: a.url,
+        wordlists: [{ path: a.wordlist, name: 'autorun', keyword: 'FUZZ' }],
+        matchCodes: a.codes || '',
+        autoFilter: false,
+      };
+      setCfg(s);
+      await start(s);
+      requestAnimationFrame(() => requestAnimationFrame(() => invoke('autorun_report', { msg: 'ui-done' })));
+    }).catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const toggleFullscreen = async () => {
+    const w = getCurrentWindow();
+    await w.setFullscreen(!(await w.isFullscreen()));
+  };
+
+  const cfgRef = useRef(cfg);
+  useEffect(() => {
+    cfgRef.current = cfg;
+  }, [cfg]);
+  const focusSearch = useCallback(() => {
+    setTab('results');
+    requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search')?.focus());
+  }, []);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
       if (e.key === 'F11') {
         e.preventDefault();
         toggleFullscreen();
+      } else if (e.ctrlKey && e.key === 'Enter') {
+        e.preventDefault();
+        start(cfgRef.current);
+      } else if (e.ctrlKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        focusSearch();
+      } else if (e.ctrlKey && (e.key === '+' || e.key === '=')) {
+        e.preventDefault();
+        zoomBy(0.1);
+      } else if (e.ctrlKey && (e.key === '-' || e.key === '_')) {
+        e.preventDefault();
+        zoomBy(-0.1);
+      } else if (e.ctrlKey && e.key === '0') {
+        e.preventDefault();
+        zoomBy(0);
+      } else if (e.key === 'Escape') {
+        setModal(null);
       }
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [start, focusSearch, zoomBy]);
 
-  const handleAddWordlist = async () => {
+  const addWordlists = async () => {
     try {
-      const selected = await openDialog({
+      const picked = await openDialog({
         multiple: true,
-        title: 'Select Wordlist Files',
-        filters: [{ name: 'Text/Lists', extensions: ['txt', 'csv', 'list'] }]
+        title: 'Select wordlists',
+        filters: [{ name: 'Wordlists', extensions: ['txt', 'csv', 'list', 'lst'] }, { name: 'All files', extensions: ['*'] }],
       });
-      const generateTag = () => {
-        const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-        let result = '';
-        for (let i = 0; i < 4; i++) result += chars.charAt(Math.floor(Math.random() * chars.length));
-        return result;
-      };
-
-      const processSelection = (paths: string[]) => paths.map(p => {
-        const name = p.split(/[/\\]/).pop() || p;
-        return { path: p, tag: generateTag(), name };
-      });
-
-      if (Array.isArray(selected)) setWordlists(prev => [...prev, ...processSelection(selected)]);
-      else if (selected) setWordlists(prev => [...prev, ...processSelection([selected])]);
-    } catch (err) {
-      alert(`Tauri OS Error: ${err}`);
-    }
-  };
-
-  const removeWordlist = (tagToRemove: string) => setWordlists(prev => prev.filter(wl => wl.tag !== tagToRemove));
-
-  const handleClearTree = () => {
-    setTreeData(null);
-    setSelectedNode(null);
-  };
-
-  const handleUndo = () => {
-    setWordlists(prev => prev.slice(0, -1));
-  };
-  const handleRedo = () => { document.execCommand('redo'); };
-  const handleCopy = () => { document.execCommand('copy'); };
-  const handlePaste = () => { document.execCommand('paste'); };
-  const handleCheckUpdates = () => { alert("No updates available. You are running the latest version from Docker."); };
-  const handleAbout = () => { alert("FFIG Core v1.0\nHigh performance web fuzzer."); };
-  const handleExit = () => { getCurrentWindow().close(); };
-
-  // --- NEW: EXPORT LOGIC ---
-  const handleExportTree = async (format: string) => {
-    if (!treeData) {
-      alert("No tree data available to export yet.");
-      return;
-    }
-
-    try {
-      let ext = format.toLowerCase();
-      if (ext === 'jpeg') ext = 'jpg';
-      if (ext === 'text') ext = 'txt';
-
-      const filePath = await saveDialog({
-        title: `Export Fuzzing Tree as ${format}`,
-        defaultPath: `ffig_tree.${ext}`,
-        filters: [{ name: format, extensions: [ext] }]
-      });
-
-      if (!filePath) return; // User cancelled
-
-      // Helper for flatten tree
-      const flattenTree = (node: any, prefix: string = '') => {
-        let results: any[] = [];
-        const path = prefix + (node.name === 'root' ? '' : `/${node.name}`);
-        if (node.name !== 'root') {
-          results.push({ path: path || '/', status: node.status, size: node.size });
-        }
-        if (node.children) {
-          node.children.forEach((c: any) => {
-            results = results.concat(flattenTree(c, path));
+      if (!picked) return;
+      const paths = Array.isArray(picked) ? picked : [picked];
+      setCfg((c) => {
+        const wordlists = [...c.wordlists];
+        for (const path of paths) {
+          if (wordlists.some((w) => w.path === path)) continue;
+          wordlists.push({
+            path,
+            name: path.split(/[/\\]/).pop() || path,
+            keyword: nextKeyword(wordlists.map((w) => w.keyword)),
           });
         }
-        return results;
-      };
-
-      const flatData = flattenTree(treeData);
-
-      if (format === 'JSON') {
-        await writeTextFile(filePath, JSON.stringify(treeData, null, 2));
-      } else if (format === 'CSV') {
-        const lines = ['Path,Status,Size'];
-        flatData.forEach((row: any) => lines.push(`${row.path},${row.status},${row.size}`));
-        await writeTextFile(filePath, lines.join('\n'));
-      } else if (format === 'TEXT') {
-        const lines = flatData.map((row: any) => `[${row.status}] ${row.path} (Size: ${row.size})`);
-        await writeTextFile(filePath, lines.join('\n'));
-      } else if (format === 'XML') {
-        let xml = '<?xml version="1.0" encoding="UTF-8"?>\n<tree>\n';
-        flatData.forEach((row: any) => {
-          xml += `  <node path="${row.path}" status="${row.status}" size="${row.size}" />\n`;
-        });
-        xml += '</tree>';
-        await writeTextFile(filePath, xml);
-      } else if (format === 'HTML') {
-        let html = '<!DOCTYPE html><html><head><title>FFIG Export</title></head><body><h1>FFIG Fuzzing Results</h1><ul>';
-        flatData.forEach((row: any) => {
-          html += `<li><b>[${row.status}]</b> ${row.path} <i>(${row.size} bytes)</i></li>`;
-        });
-        html += '</ul></body></html>';
-        await writeTextFile(filePath, html);
-      } else if (format === 'ZIP') {
-        const zip = new JSZip();
-        zip.file("ffig_tree.json", JSON.stringify(treeData, null, 2));
-        zip.file("ffig_tree.csv", ['Path,Status,Size'].concat(flatData.map((row: any) => `${row.path},${row.status},${row.size}`)).join('\n'));
-        const content = await zip.generateAsync({ type: 'uint8array' });
-        await writeFile(filePath, content);
-      } else if (['PNG', 'JPEG'].includes(format)) {
-        const treeElement = document.querySelector('.ffig-main-container-mid');
-        if (!treeElement) throw new Error("Tree visual element not found");
-
-        let dataUrl = '';
-        if (format === 'PNG') dataUrl = await htmlToImage.toPng(treeElement as HTMLElement, { backgroundColor: activeTheme.MasterBgColor });
-        if (format === 'JPEG') dataUrl = await htmlToImage.toJpeg(treeElement as HTMLElement, { backgroundColor: activeTheme.MasterBgColor });
-
-        const base64Data = dataUrl.split(',')[1];
-        const binaryData = Uint8Array.from(atob(base64Data), c => c.charCodeAt(0));
-        await writeFile(filePath, binaryData);
-      } else if (format === 'PDF') {
-        const treeElement = document.querySelector('.ffig-main-container-mid');
-        if (!treeElement) throw new Error("Tree visual element not found");
-
-        const dataUrl = await htmlToImage.toPng(treeElement as HTMLElement, { backgroundColor: activeTheme.MasterBgColor });
-        const pdf = new jsPDF('p', 'mm', 'a4');
-        const imgProps = pdf.getImageProperties(dataUrl);
-        const pdfWidth = pdf.internal.pageSize.getWidth();
-        const pdfHeight = (imgProps.height * pdfWidth) / imgProps.width;
-        pdf.addImage(dataUrl, 'PNG', 0, 0, pdfWidth, pdfHeight);
-
-        const pdfArrayBuffer = pdf.output('arraybuffer');
-        await writeFile(filePath, new Uint8Array(pdfArrayBuffer));
-      }
-
-      alert(`Successfully exported as ${format} to ${filePath}`);
-    } catch (err) {
-      alert(`Export Failed: ${err}`);
+        return { ...c, wordlists };
+      });
+      setOpen((o) => ({ ...o, target: true }));
+    } catch (e) {
+      setNotice({ kind: 'error', text: `Could not open the file dialog: ${e}` });
     }
   };
 
-  const TOP_MENUS = getTopMenus(
-    activeTheme.Name,
-    setActiveThemeKey,
-    handleAddWordlist,
-    () => setShowRemoveModal(true),
-    toggleFullscreen,
-    handleExportTree,
-    handleClearTree,
-    handleUndo,
-    handleRedo,
-    handleCopy,
-    handlePaste,
-    handleCheckUpdates,
-    handleAbout,
-    handleExit
-  );
+  const updateWordlist = (i: number, keyword: string) =>
+    setCfg((c) => ({ ...c, wordlists: c.wordlists.map((w, j) => (j === i ? { ...w, keyword } : w)) }));
+  const removeWordlist = (i: number) =>
+    setCfg((c) => ({ ...c, wordlists: c.wordlists.filter((_, j) => j !== i) }));
 
-  const [leftWidth, setLeftWidth] = useState(350);
-  const [rightWidth, setRightWidth] = useState(300);
-  const [tabs, setTabs] = useState({ target: false, http: false, network: false, crypto: false, matchers: false, recursion: false, electron: false });
-  const toggleTab = (tabName: keyof typeof tabs) => setTabs(prev => ({ ...prev, [tabName]: !prev[tabName] }));
-
-  const [useProxy, setUseProxy] = useState(false);
-  const [useRedirect, setUseRedirect] = useState(false);
-  const [disableAutoFilter, setDisableAutoFilter] = useState(false);
-  const [useMatchSize, setUseMatchSize] = useState(false);
-  const [useFilterSize, setUseFilterSize] = useState(false);
-  const [useRecursion, setUseRecursion] = useState(false);
-  const [useRecursionDepth, setUseRecursionDepth] = useState(false);
-  const [useLiveTelemetry, setUseLiveTelemetry] = useState(false);
-  const [url, setUrl] = useState('');
-  const [method, setMethod] = useState('GET');
-  const [wordlistMode, setWordlistMode] = useState('clusterbomb');
-  const [headers, setHeaders] = useState('');
-  const [reqData, setReqData] = useState('');
-  const [threads, setThreads] = useState('');
-  const [timeout, setTimeoutVal] = useState('');
-  const [proxyAddress, setProxyAddress] = useState('');
-  const [mutator, setMutator] = useState('');
-  const [matchCodes, setMatchCodes] = useState('');
-  const [filterCodes, setFilterCodes] = useState('');
-  const [matchSizes, setMatchSizes] = useState('');
-  const [filterSizes, setFilterSizes] = useState('');
-  const [recursionDepth, setRecursionDepth] = useState('');
-
-  const [fuzzerOutput, setFuzzerOutput] = useState<string>('');
-  const [isFuzzing, setIsFuzzing] = useState(false);
-  const [treeData, setTreeData] = useState<any>(null);
-  const [selectedNode, setSelectedNode] = useState<InspectorData | null>(null);
-
-  const [stats, setStats] = useState({ jobs: 0, totalJobs: 0, rps: 0, execTime: '00:00:00.000' });
-  useEffect(() => {
-    let interval: ReturnType<typeof setInterval>;
-    if (isFuzzing) {
-      const startTime = Date.now();
-      // Added .000 to the default time string
-      setStats({ jobs: 0, totalJobs: 0, rps: 0, execTime: '00:00:00.000' });
-
-      // Run at 30ms for a buttery smooth UI refresh rate
-      interval = setInterval(() => {
-        const elapsed = Date.now() - startTime;
-
-        // Calculate high-precision time
-        const ms = elapsed % 1000;
-        const seconds = Math.floor((elapsed / 1000) % 60);
-        const minutes = Math.floor((elapsed / 1000 / 60) % 60);
-        const hours = Math.floor(elapsed / 1000 / 3600);
-
-        const formattedTime = `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}:${seconds.toString().padStart(2, '0')}.${ms.toString().padStart(3, '0')}`;
-
-        setStats(prev => {
-          const newJobs = Math.min(prev.jobs + Math.floor(Math.random() * 500), prev.totalJobs);
-
-          // True RPS Math: Total jobs completed / Elapsed time in seconds
-          const elapsedSecs = elapsed / 1000;
-          const currentRps = elapsedSecs > 0 ? Math.floor(newJobs / elapsedSecs) : 0;
-
-          return {
-            ...prev,
-            execTime: formattedTime,
-            jobs: newJobs,
-            rps: currentRps
-          };
-        });
-      }, 30);
-    }
-    return () => clearInterval(interval);
-  }, [isFuzzing]);
-
-
-
-
-  const handleNodeSelect = useCallback((data: InspectorData) => setSelectedNode(data), []);
-
-  const getHttpStatusText = (code: number) => {
-    const codes: Record<number, string> = { 200: "OK", 301: "Moved Permanently", 302: "Found", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 500: "Internal Error" };
-    return codes[code] || "Unknown";
-  };
-
-  // --- NEW: FULL URL RECONSTRUCTION LOGIC ---
-  const getFullUrlForSelected = () => {
-    if (!selectedNode || !url) return '';
-    let origin = url;
-    try {
-      origin = new URL(url.startsWith('http') ? url : `http://${url}`).origin;
-    } catch (e) { }
-    const cleanPath = selectedNode.path.startsWith('/') ? selectedNode.path : `/${selectedNode.path}`;
-    return `${origin}${cleanPath}`;
-  };
-
-  const handleCopyUrl = async () => {
-    const fullUrl = getFullUrlForSelected();
-    if (fullUrl) await navigator.clipboard.writeText(fullUrl);
-  };
-
-  const handleOpenBrowser = async () => {
-    const fullUrl = getFullUrlForSelected();
-    if (fullUrl) {
-      try {
-        await openBrowser(fullUrl);
-      } catch (err) {
-        alert("Failed to open OS Browser. Is @tauri-apps/plugin-shell installed?");
-      }
-    }
-  };
-
-  const launchFuzzer = async () => {
-    if (!url || wordlists.length === 0) {
-      alert("Error: You must provide a Target URL and at least one Wordlist.");
+  const doExport = async (format: ExportFormat) => {
+    if (store.nodeCount === 0) {
+      setNotice({ kind: 'error', text: 'There are no results to export yet.' });
       return;
     }
-    setIsFuzzing(true);
-    setFuzzerOutput('[*] Initializing FFIG Core Engine...\n');
-    setTreeData(null);
     try {
-      const args: string[] = [];
-      args.push('-u', url);
-      wordlists.forEach(wl => args.push('-w', `${wl.path}:${wl.tag}`));
-      if (wordlistMode) args.push('-m', wordlistMode);
-      if (method) args.push('-X', method);
-      if (headers) args.push('-H', headers);
-      if (reqData) args.push('-d', reqData);
-      if (threads) args.push('-t', threads);
-      if (timeout) args.push('-T', timeout);
-      if (useRedirect) args.push('-r');
-      if (useProxy && proxyAddress) args.push('-x', proxyAddress);
-      if (mutator) args.push('-M', mutator);
-      if (disableAutoFilter) args.push('-A');
-      if (matchCodes) args.push('-c', matchCodes);
-      if (filterCodes) args.push('-f', filterCodes);
-      if (useMatchSize && matchSizes) args.push('-S', matchSizes);
-      if (useFilterSize && filterSizes) args.push('-F', filterSizes);
-      if (useRecursion) args.push('-R');
-      if (useRecursionDepth && recursionDepth) args.push('-D', recursionDepth);
-      if (useLiveTelemetry) args.push('-l');
-
-      let unlistenHit: () => void;
-      let unlistenLog: () => void;
-
-      unlistenHit = await listen<string>('fuzzer-hit', (event) => {
-        try {
-          const parsedJSON = JSON.parse(event.payload.trim());
-          setTreeData(parsedJSON);
-
-          const countNodes = (node: any): number => {
-            let count = 1;
-            if (node.children) node.children.forEach((c: any) => count += countNodes(c));
-            return count;
-          };
-          const totalNodes = countNodes(parsedJSON);
-
-          setStats(prev => ({ ...prev, jobs: totalNodes, totalJobs: totalNodes }));
-        } catch (e) {
-          console.error("Failed to parse fuzzer hit:", e);
-        }
+      const ext = exportExtension(format);
+      const path = await saveDialog({
+        title: `Export results as ${format}`,
+        defaultPath: `ffig_results.${ext}`,
+        filters: [{ name: format, extensions: [ext] }],
       });
-
-      unlistenLog = await listen<string>('fuzzer-log', (event) => {
-        setFuzzerOutput(prev => prev + event.payload + '\n');
-      });
-
-      try {
-        const startTimeStr = Date.now();
-        const timerInterval = setInterval(() => {
-          const diff = Date.now() - startTimeStr;
-          const d = new Date(diff);
-          const execStr = d.toISOString().slice(11, 23); // HH:mm:ss.SSS
-          setStats(prev => {
-            // Calculate RPS: hits/jobs per second. Let's use jobs.
-            const rps = diff > 0 ? Math.floor((prev.jobs / diff) * 1000) : 0;
-            return { ...prev, execTime: execStr, rps: rps };
-          });
-        }, 100);
-
-        const response: string = await invoke('run_fuzzer', { args });
-        clearInterval(timerInterval);
-
-        setFuzzerOutput(prev => prev + '\n' + response + '\n');
-      } finally {
-        if (unlistenHit) unlistenHit();
-        if (unlistenLog) unlistenLog();
-      }
-
-    } catch (err) {
-      setFuzzerOutput(prev => prev + `\n[-] FATAL RUST/CPP ERROR:\n${err}`);
-    } finally {
-      setIsFuzzing(false);
+      if (!path) return;
+      const out = await buildExport(format, { bg: theme.MasterBgColor, fg: theme.MasterTextColor });
+      if (typeof out === 'string') await writeTextFile(path, out);
+      else await writeFile(path, out);
+      setNotice({ kind: 'info', text: `Exported to ${path}` });
+    } catch (e) {
+      setNotice({ kind: 'error', text: `Export failed: ${e}` });
     }
   };
 
-  const startResizingLeft = useCallback((_mouseDownEvent: React.MouseEvent) => {
-    const handleMouseMove = (e: MouseEvent) => setLeftWidth(Math.max(150, Math.min(e.clientX, 800)));
-    const handleMouseUp = () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
-    };
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('mouseup', handleMouseUp);
-  }, []);
+  const clearResults = () => {
+    if (running) return;
+    setSelected(null);
+    store.reset();
+  };
 
-  const startResizingRight = useCallback((_mouseDownEvent: React.MouseEvent) => {
-    const handleMouseMove = (e: MouseEvent) => setRightWidth(Math.max(150, Math.min(window.innerWidth - e.clientX, 800)));
-    const handleMouseUp = () => {
-      document.removeEventListener('mousemove', handleMouseMove);
-      document.removeEventListener('mouseup', handleMouseUp);
+  const startResize = (side: 'left' | 'right') => (down: React.MouseEvent) => {
+    down.preventDefault();
+    const move = (e: MouseEvent) => {
+      const px = side === 'left' ? e.clientX : window.innerWidth - e.clientX;
+      setWidths((w) => ({ ...w, [side]: Math.max(200, Math.min(px, 640)) }));
     };
-    document.addEventListener('mousemove', handleMouseMove);
-    document.addEventListener('mouseup', handleMouseUp);
-  }, []);
+    const up = () => {
+      document.removeEventListener('mousemove', move);
+      document.removeEventListener('mouseup', up);
+    };
+    document.addEventListener('mousemove', move);
+    document.addEventListener('mouseup', up);
+  };
+
+  const menus: MenuItem[] = [
+    {
+      name: 'File',
+      items: [
+        { name: 'Add wordlist…', onClick: addWordlists },
+        { name: 'Export results as', items: EXPORT_FORMATS.map((f) => ({ name: f, onClick: () => doExport(f) })) },
+        { name: 'Exit', onClick: () => getCurrentWindow().close() },
+      ],
+    },
+    {
+      name: 'Edit',
+      items: [
+        { name: 'Find in results  (Ctrl+F)', onClick: focusSearch },
+        { name: 'Clear results', onClick: clearResults },
+        { name: 'Reset all settings', onClick: () => setCfg(DEFAULTS) },
+      ],
+    },
+    {
+      name: 'View',
+      items: [
+        {
+          name: 'Theme',
+          items: Object.keys(THEMES).map((k) => ({
+            name: `${k === themeKey ? '✓' : ' '} ${THEMES[k].Name}`,
+            onClick: () => setThemeKey(k),
+          })),
+        },
+        { name: 'Expand all', onClick: () => store.setAllOpen(true) },
+        { name: 'Collapse all', onClick: () => store.setAllOpen(false) },
+        { name: `Zoom in  (Ctrl +)`, onClick: () => zoomBy(0.1) },
+        { name: `Zoom out  (Ctrl -)`, onClick: () => zoomBy(-0.1) },
+        { name: `Reset zoom  (Ctrl 0)  ·  ${Math.round(zoom * 100)}%`, onClick: () => zoomBy(0) },
+        { name: 'Fullscreen  (F11)', onClick: toggleFullscreen },
+      ],
+    },
+    {
+      name: 'Help',
+      items: [
+        { name: 'Documentation', onClick: () => { openBrowser(REPO_URL).catch(() => {}); } },
+        { name: 'Keyboard shortcuts', onClick: () => setModal('keys') },
+        { name: 'About FFIG', onClick: () => setModal('about') },
+      ],
+    },
+  ];
+
+  const bgHex = theme.MasterBgColor.replace('#', '');
+  const isDark = parseInt(bgHex.slice(0, 2), 16) + parseInt(bgHex.slice(2, 4), 16) + parseInt(bgHex.slice(4, 6), 16) < 384;
+  const themeVars = {
+    colorScheme: isDark ? 'dark' : 'light',
+    '--helper-bg': theme.HelperBgColor,
+    '--launch-bg': theme.LaunchButtonBgColor,
+    '--accent': theme.HelperTextColor,
+    '--master-bg': theme.MasterBgColor,
+    '--master-text': theme.MasterTextColor,
+    '--header-bg': theme.HeaderBgColor,
+    '--bottom-bg': theme.BottomBgColor,
+    '--ghost-text': theme.GhostTextColor,
+    '--status-2xx': theme._2xxTextColor,
+    '--status-3xx': theme._3xxTextColor,
+    '--status-4xx': theme._4xxTextColor,
+    '--status-5xx': theme._5xxTextColor,
+  } as CSSProperties;
+
+  const warnings = cautions(cfg);
+  const state = store.stats.state;
+  const emptyText =
+    state === 'idle' ? 'Add a wordlist, enter a URL with FUZZ where the words should go, and press Start.'
+      : state === 'running' ? 'Scanning. Nothing has matched yet.'
+        : state === 'failed' ? 'The scan failed. The Log tab has the details.'
+          : 'The scan finished and nothing matched.';
+
   return (
-    <div
-      spellCheck={false}
-      className="ffig-app-container"
-      style={{
-        '--helper-bg': activeTheme.HelperBgColor,
-        '--launch-bg': activeTheme.LaunchButtonBgColor,
-        '--helper-text': activeTheme.HelperTextColor,
-        '--master-bg': activeTheme.MasterBgColor,
-        '--master-text': activeTheme.MasterTextColor,
-        '--header-bg': activeTheme.HeaderBgColor,
-        '--header-text': activeTheme.HeaderTextColor,
-        '--bottom-bg': activeTheme.BottomBgColor,
-        '--url-placeholder': activeTheme.UrlPlaceHolderTextColor,
-        '--ghost-text': activeTheme.GhostTextColor,
-        '--status-2xx': activeTheme._2xxTextColor,
-        '--status-3xx': activeTheme._3xxTextColor,
-        '--status-4xx': activeTheme._4xxTextColor,
-      } as React.CSSProperties}
-    >
+    <div className="app" style={themeVars} spellCheck={false}>
+      <nav className="menubar">
+        {menus.map((m) => <Menu key={m.name} item={m} top />)}
+      </nav>
 
-      <div className="ffig-header-helper-container"> {/* the holy 4 */}
+      <header className="toolbar">
+        <select className="method" value={cfg.method} onChange={(e) => set('method', e.target.value)}>
+          {['GET', 'HEAD', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'].map((m) => <option key={m}>{m}</option>)}
+        </select>
+        <input
+          className="url"
+          type="text"
+          placeholder="https://target.example/FUZZ"
+          value={cfg.url}
+          onChange={(e) => set('url', e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && start(cfg)}
+        />
+        {running
+          ? <button className="launch stop" onClick={stop}>Stop</button>
+          : <button className="launch" onClick={() => start(cfg)}>Start</button>}
+      </header>
 
-        {TOP_MENUS.map((menu, idx) => (
-          <RecursiveMenu key={idx} item={menu} isTopLevel={true} />
-        ))}
-
-      </div>
-
-      <div className="ffig-header-container">
-
-        <div className="ffig-header-container-left">
-
-          <div className="ffig-header-container-left-import-config">
-
-            <button id="import-config" onClick={handleAddWordlist}>
-
-              Import wordlist...
-
-            </button>
-
-          </div>
-
-          <div className="ffig-header-container-left-select-right">
-
-            <select className="DropDownButton" id="GET-POST" value={method} onChange={e => setMethod(e.target.value)}>
-
-              <option>GET</option>
-
-              <option>POST</option>
-
-              <option>HEAD</option>
-
-              <option>DELETE</option>
-
-            </select>
-
-          </div>
-
+      {notice && (
+        <div className={`notice ${notice.kind}`}>
+          <span>{notice.text}</span>
+          <button onClick={() => setNotice(null)}>✕</button>
         </div>
+      )}
 
-        <div className="ffig-header-container-mid"> {/* GET/POST + URL BAR */}
-
-          <div className="URL-Bar">
-
-            <input id="UrlBarInputField" type="url" placeholder="http://127.0.0.1/FUZZ" value={url} onChange={e => setUrl(e.target.value)} />
-
-          </div>
-
-        </div>
-
-        <div className="ffig-header-container-right">
-
-          <div className="Fuzz-button-container">
-
-            <button id="Fuzz-Launch-Button" onClick={launchFuzzer} disabled={isFuzzing}>
-              {isFuzzing ? "Running..." : "Start"}
-            </button>
-
-          </div>
-
-          <div className="Fuzz-export-button-container">
-
-            <button id="Fuzz-export-button" onClick={() => handleExportTree('JSON')}>
-              Export...
-            </button>
-          </div>
-
-        </div>
-
-      </div>
-
-      <div className="ffig-main-container">
-
-        {/* Left Panel: Width driven by React State */}
-        <div className="ffig-main-container-left" style={{ width: leftWidth }}>
-          <div className="ffig-main-container-top-header-container">
-
-            <span className="ffig-main-container-top-header">
-
-              Config Panel
-
-            </span>
-
-          </div>
-
-          <div className="config-accordion">
-
-            {/* --- TARGET & INPUT OPTIONS --- */}
-            <div className="config-accordion-header" onClick={() => toggleTab('target')}>
-              <span>TARGET & INPUT OPTIONS</span>
-              <span className={`accordion-arrow ${tabs.target ? 'open' : ''}`}>▶</span>
-            </div>
-            <div className={`config-accordion-wrapper ${tabs.target ? 'open' : ''}`}>
-              <div className="config-accordion-content">
-                <div className="config-input-group">
-                  <label>Wordlist (-w)</label>
+      <main className="panes">
+        <aside className="pane config" style={{ width: widths.left }}>
+          <Section title="Target" open={!!open.target} onToggle={() => toggleSection('target')}>
+            <div className="field">
+              <span className="field-label">Wordlists<code>-w</code></span>
+              {cfg.wordlists.map((w, i) => (
+                <div className="wordlist" key={w.path} title={w.path}>
+                  <span className="wordlist-name">{w.name}</span>
                   <input
-                    type="text"
-                    placeholder="Use File > Add Wordlist..."
-                    className="config-text-input"
-                    value={wordlists.map(w => `${w.name}:${w.tag}`).join(', ')}
-                    readOnly
-                    title={wordlists.map(w => `${w.name}:${w.tag}`).join('\n')}
+                    className="wordlist-keyword"
+                    value={w.keyword}
+                    title="The text in the request that is replaced by words from this list"
+                    onChange={(e) => updateWordlist(i, e.target.value.replace(/\s/g, ''))}
                   />
+                  <button className="icon-btn" title="Remove" onClick={() => removeWordlist(i)}>✕</button>
                 </div>
-                <div className="config-input-group">
-                  <label>Mode (-m)</label>
-                  <select
-                    className="config-select-input"
-                    value={wordlistMode}
-                    onChange={(e) => setWordlistMode(e.target.value)}
+              ))}
+              <button className="btn" onClick={addWordlists}>Add wordlist…</button>
+            </div>
+            {cfg.wordlists.length > 1 && (
+              <Field label="Combine lists" flag="-m" hint={
+                cfg.mode === 'clusterbomb' ? 'Every combination of words.'
+                  : cfg.mode === 'pitchfork' ? 'Line 1 with line 1, line 2 with line 2.'
+                    : 'One position at a time, the others left as written.'}>
+                <select value={cfg.mode} onChange={(e) => set('mode', e.target.value)}>
+                  <option value="clusterbomb">clusterbomb</option>
+                  <option value="pitchfork">pitchfork</option>
+                  <option value="sniper">sniper</option>
+                </select>
+              </Field>
+            )}
+          </Section>
+
+          <Section title="Speed" open={!!open.speed} onToggle={() => toggleSection('speed')}>
+            <Field label="Protocol" hint={
+              cfg.protocol === 'h1' ? 'One request per round trip on each connection.'
+                : cfg.protocol === 'pipeline' ? 'Several requests per round trip. Much faster on remote targets; falls back by itself if the server cannot take it.'
+                  : 'Many requests at once on each connection. Falls back to HTTP/1.1 if the server does not offer HTTP/2.'}>
+              <select value={cfg.protocol} onChange={(e) => set('protocol', e.target.value as Protocol)}>
+                <option value="h1">HTTP/1.1</option>
+                <option value="pipeline">HTTP/1.1 pipelined</option>
+                <option value="h2">HTTP/2</option>
+              </select>
+            </Field>
+            {cfg.protocol !== 'h1' && (
+              <Field label={cfg.protocol === 'pipeline' ? 'Requests per round trip' : 'Streams per connection'} flag="-p">
+                <input type="number" min={1} max={256} placeholder={cfg.protocol === 'pipeline' ? '16' : '100'}
+                  value={cfg.depth} onChange={(e) => set('depth', e.target.value)} />
+              </Field>
+            )}
+            <div className="row">
+              <Field label="Connections" flag="-t">
+                <input type="number" min={1} placeholder="40" value={cfg.connections} onChange={(e) => set('connections', e.target.value)} />
+              </Field>
+              <Field label="Timeout (s)" flag="-T">
+                <input type="number" min={1} placeholder="10" value={cfg.timeout} onChange={(e) => set('timeout', e.target.value)} />
+              </Field>
+            </div>
+            {warnings.map((w) => <div className="caution" key={w}>{w}</div>)}
+          </Section>
+
+          <Section title="Request" open={!!open.request} onToggle={() => toggleSection('request')}>
+            <Field label="Headers" flag="-H" hint="One per line.">
+              <textarea rows={3} placeholder={'Authorization: Bearer …\nX-Tenant: FUZZ'} value={cfg.headers} onChange={(e) => set('headers', e.target.value)} />
+            </Field>
+            <Field label="Body" flag="-d">
+              <textarea rows={2} placeholder='{"user": "FUZZ"}' value={cfg.data} onChange={(e) => set('data', e.target.value)} />
+            </Field>
+            <Field label="Transform words" flag="-M" hint="For example md5, sha256 or base64.">
+              <input type="text" placeholder="none" value={cfg.mutator} onChange={(e) => set('mutator', e.target.value)} />
+            </Field>
+            <Field label="Proxy" flag="-x">
+              <input type="text" placeholder="http://127.0.0.1:8080" value={cfg.proxy} onChange={(e) => set('proxy', e.target.value)} />
+            </Field>
+            <Check label="Follow redirects" flag="-r" checked={cfg.followRedirects} onChange={(v) => set('followRedirects', v)} />
+          </Section>
+
+          <Section title="Matching" open={!!open.matching} onToggle={() => toggleSection('matching')}>
+            <Check label="Hide the server's not-found page automatically" checked={cfg.autoFilter} onChange={(v) => set('autoFilter', v)} />
+            <div className="row">
+              <Field label="Show status" flag="-c">
+                <input type="text" placeholder="200,204,301,…" value={cfg.matchCodes} onChange={(e) => set('matchCodes', e.target.value)} />
+              </Field>
+              <Field label="Hide status" flag="-f">
+                <input type="text" placeholder="404,500" value={cfg.filterCodes} onChange={(e) => set('filterCodes', e.target.value)} />
+              </Field>
+            </div>
+            <div className="row">
+              <Field label="Show size" flag="-S">
+                <input type="text" placeholder="65,130" value={cfg.matchSizes} onChange={(e) => set('matchSizes', e.target.value)} />
+              </Field>
+              <Field label="Hide size" flag="-F">
+                <input type="text" placeholder="0-64,180" value={cfg.filterSizes} onChange={(e) => set('filterSizes', e.target.value)} />
+              </Field>
+            </div>
+          </Section>
+
+          <Section title="Recursion" open={!!open.recursion} onToggle={() => toggleSection('recursion')}>
+            <Check label="Scan inside directories that are found" flag="-R" checked={cfg.recursion} onChange={(v) => set('recursion', v)} />
+            <Field label="Maximum depth" flag="-D">
+              <input type="number" min={0} placeholder="0" disabled={!cfg.recursion} value={cfg.recursionDepth} onChange={(e) => set('recursionDepth', e.target.value)} />
+            </Field>
+          </Section>
+        </aside>
+
+        <div className="resizer" onMouseDown={startResize('left')} />
+
+        <section className="pane results">
+          <div className="results-bar">
+            <div className="tabs">
+              <button className={tab === 'results' ? 'active' : ''} onClick={() => setTab('results')}>Results</button>
+              <button className={tab === 'log' ? 'active' : ''} onClick={() => setTab('log')}>Log</button>
+            </div>
+            {tab === 'results' && (
+              <>
+                <input className="search" type="text" placeholder="Filter by path" value={search} onChange={(e) => setSearch(e.target.value)} />
+                {STATUS_CLASSES.map((c) => store.classCounts[c] > 0 && (
+                  <button
+                    key={c}
+                    className={`chip s-${c}${hidden.has(c) ? ' off' : ''}`}
+                    title={hidden.has(c) ? `Show ${c} results` : `Hide ${c} results`}
+                    onClick={() => setHidden((h) => {
+                      const next = new Set(h);
+                      if (next.has(c)) next.delete(c);
+                      else next.add(c);
+                      return next;
+                    })}
                   >
-                    <option value="clusterbomb">clusterbomb</option>
-                    <option value="pitchfork">pitchfork</option>
-                    <option value="sniper">sniper</option>
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            {/* --- HTTP REQUEST OPTIONS --- */}
-            <div className="config-accordion-header" onClick={() => toggleTab('http')}>
-              <span>HTTP REQUEST OPTIONS</span>
-              <span className={`accordion-arrow ${tabs.http ? 'open' : ''}`}>▶</span>
-            </div>
-            <div className={`config-accordion-wrapper ${tabs.http ? 'open' : ''}`}>
-              <div className="config-accordion-content">
-                <div className="config-input-group">
-                  <label>Custom Headers (-H)</label>
-                  <input
-                    type="text"
-                    placeholder="Authorization: Bearer..."
-                    className="config-text-input"
-                    value={headers}
-                    onChange={(e) => setHeaders(e.target.value)}
-                  />
-                </div>
-                <div className="config-input-group">
-                  <label>Request Data (-d)</label>
-                  <input
-                    type="text"
-                    placeholder='{"user": "FUZZ"}'
-                    className="config-text-input"
-                    value={reqData}
-                    onChange={(e) => setReqData(e.target.value)}
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* --- NETWORK & PROXY --- */}
-            <div className="config-accordion-header" onClick={() => toggleTab('network')}>
-              <span>NETWORK & PROXY</span>
-              <span className={`accordion-arrow ${tabs.network ? 'open' : ''}`}>▶</span>
-            </div>
-            <div className={`config-accordion-wrapper ${tabs.network ? 'open' : ''}`}>
-              <div className="config-accordion-content">
-                <div className="config-input-group">
-                  <label>Threads (-t)</label>
-                  <input
-                    type="number"
-                    placeholder="40"
-                    className="config-text-input"
-                    value={threads}
-                    onChange={(e) => setThreads(e.target.value)}
-                  />
-                </div>
-                <div className="config-input-group">
-                  <label>Timeout (-timeout)</label>
-                  <input
-                    type="number"
-                    placeholder="10"
-                    className="config-text-input"
-                    value={timeout}
-                    onChange={(e) => setTimeoutVal(e.target.value)}
-                  />
-                </div>
-                <div className={`config-checkbox-group ${useRedirect ? 'active' : ''}`} style={{ marginTop: '10px' }}>
-                  <input type="checkbox" id="follow-redirect" checked={useRedirect} onChange={(e) => setUseRedirect(e.target.checked)} />
-                  <label htmlFor="follow-redirect">Follow Redirects (-r)</label>
-                </div>
-                <div className={`config-checkbox-group ${useProxy ? 'active' : ''}`} style={{ marginTop: '5px' }}>
-                  <input type="checkbox" id="enable-proxy" checked={useProxy} onChange={(e) => setUseProxy(e.target.checked)} />
-                  <label htmlFor="enable-proxy">Upstream Proxy (-x)</label>
-                </div>
-                <input
-                  type="text"
-                  placeholder="http://127.0.0.1:8080"
-                  className="config-text-input"
-                  disabled={!useProxy}
-                  value={proxyAddress}
-                  onChange={(e) => setProxyAddress(e.target.value)}
-                />
-              </div>
-            </div>
-
-            {/* --- DATA MUTATION & CRYPTO --- */}
-            <div className="config-accordion-header" onClick={() => toggleTab('crypto')}>
-              <span>DATA MUTATION</span>
-              <span className={`accordion-arrow ${tabs.crypto ? 'open' : ''}`}>▶</span>
-            </div>
-            <div className={`config-accordion-wrapper ${tabs.crypto ? 'open' : ''}`}>
-              <div className="config-accordion-content">
-                <div className="config-input-group">
-                  <label>Mutator Pipeline (-M)</label>
-                  <input
-                    type="text"
-                    placeholder="sha256, md5, base64"
-                    className="config-text-input"
-                    value={mutator}
-                    onChange={(e) => setMutator(e.target.value)}
-                  />
-                </div>
-              </div>
-            </div>
-
-            {/* --- MATCHERS & FILTERS --- */}
-            <div className="config-accordion-header" onClick={() => toggleTab('matchers')}>
-              <span>MATCHERS & FILTERS</span>
-              <span className={`accordion-arrow ${tabs.matchers ? 'open' : ''}`}>▶</span>
-            </div>
-            <div className={`config-accordion-wrapper ${tabs.matchers ? 'open' : ''}`}>
-              <div className="config-accordion-content">
-                <div className={`config-checkbox-group ${disableAutoFilter ? 'active' : ''}`} style={{ marginBottom: '10px' }}>
-                  <input type="checkbox" id="disable-auto-filter" checked={disableAutoFilter} onChange={(e) => setDisableAutoFilter(e.target.checked)} />
-                  <label htmlFor="disable-auto-filter">Disable Auto-Filter (-A)</label>
-                </div>
-
-                <div className="config-input-group">
-                  <label>Match Codes (-mc)</label>
-                  <input
-                    type="text"
-                    placeholder="200-299,301,302,401,403"
-                    className="config-text-input"
-                    value={matchCodes}
-                    onChange={(e) => setMatchCodes(e.target.value)}
-                  />
-                </div>
-                <div className="config-input-group" style={{ marginBottom: '10px' }}>
-                  <label>Filter Codes (-fc)</label>
-                  <input
-                    type="text"
-                    placeholder="404,500"
-                    className="config-text-input"
-                    value={filterCodes}
-                    onChange={(e) => setFilterCodes(e.target.value)}
-                  />
-                </div>
-
-                <div className={`config-checkbox-group ${useMatchSize ? 'active' : ''}`}>
-                  <input type="checkbox" id="use-match-size" checked={useMatchSize} onChange={(e) => setUseMatchSize(e.target.checked)} />
-                  <label htmlFor="use-match-size">Match Sizes (-ms)</label>
-                </div>
-                <input
-                  type="text"
-                  placeholder="65,130,520-"
-                  className="config-text-input"
-                  disabled={!useMatchSize}
-                  value={matchSizes}
-                  onChange={(e) => setMatchSizes(e.target.value)}
-                />
-
-                <div className={`config-checkbox-group ${useFilterSize ? 'active' : ''}`} style={{ marginTop: '10px' }}>
-                  <input type="checkbox" id="use-filter-size" checked={useFilterSize} onChange={(e) => setUseFilterSize(e.target.checked)} />
-                  <label htmlFor="use-filter-size">Filter Sizes (-fs)</label>
-                </div>
-                <input
-                  type="text"
-                  placeholder="0-64,180,360"
-                  className="config-text-input"
-                  disabled={!useFilterSize}
-                  value={filterSizes}
-                  onChange={(e) => setFilterSizes(e.target.value)}
-                />
-              </div>
-            </div>
-
-            {/* --- RECURSION --- */}
-            <div className="config-accordion-header" onClick={() => toggleTab('recursion')}>
-              <span>RECURSION</span>
-              <span className={`accordion-arrow ${tabs.recursion ? 'open' : ''}`}>▶</span>
-            </div>
-            <div className={`config-accordion-wrapper ${tabs.recursion ? 'open' : ''}`}>
-              <div className="config-accordion-content">
-                <div className={`config-checkbox-group ${useRecursion ? 'active' : ''}`}>
-                  <input type="checkbox" id="use-recursion" checked={useRecursion} onChange={(e) => setUseRecursion(e.target.checked)} />
-                  <label htmlFor="use-recursion">Enable Recursion (-R)</label>
-                </div>
-
-                <div className={`config-checkbox-group ${useRecursionDepth ? 'active' : ''}`} style={{ marginTop: '15px' }}>
-                  <input type="checkbox" id="use-recursion-depth" checked={useRecursionDepth} onChange={(e) => setUseRecursionDepth(e.target.checked)} />
-                  <label htmlFor="use-recursion-depth">Max Depth Constraint (-D)</label>
-                </div>
-                <input
-                  type="number"
-                  placeholder="5"
-                  className="config-text-input"
-                  disabled={!useRecursionDepth}
-                  value={recursionDepth}
-                  onChange={(e) => setRecursionDepth(e.target.value)}
-                />
-              </div>
-            </div>
-
-            {/* --- ELECTRON --- */}
-            <div className="config-accordion-header" onClick={() => toggleTab('electron')}>
-              <span> INTERFACE </span>
-              <span className={`accordion-arrow ${tabs.electron ? 'open' : ''}`}>▶</span>
-            </div>
-            <div className={`config-accordion-wrapper ${tabs.electron ? 'open' : ''}`}>
-              <div className="config-accordion-content">
-                <div className={`config-checkbox-group ${useLiveTelemetry ? 'active' : ''}`}>
-                  <input type="checkbox" id="use-live-telemetry" checked={useLiveTelemetry} onChange={(e) => setUseLiveTelemetry(e.target.checked)} />
-                  <label htmlFor="use-live-telemetry">Live JSON Telemetry (-l)</label>
-                </div>
-              </div>
-            </div>
-
-          </div>
-
-        </div>
-
-        {/* Resizer Bar 1 */}
-        <div className="resizer" onMouseDown={startResizingLeft}></div>
-
-        {/* Mid Panel: flex-1 to auto-fill space */}
-        <div className="ffig-main-container-mid">
-          <div className="ffig-main-container-top-header-container">
-            <span className="ffig-main-container-top-header">Tree</span>
-          </div>
-
-          <div style={{ padding: '15px', flex: 1, overflowY: 'auto' }}>
-            {treeData ? (
-              <FuzzTreeNode
-                node={treeData}
-                onSelect={handleNodeSelect}
-                selectedPath={selectedNode?.path || ''}
-              />
-            ) : (
-              <pre style={{ color: 'var(--helper-text)', fontFamily: 'arial', whiteSpace: 'pre-wrap', fontSize: '17px' }}>
-                {fuzzerOutput || "Awaiting telemetry data..."}
-              </pre>
+                    {c} <b>{store.classCounts[c].toLocaleString()}</b>
+                  </button>
+                ))}
+                <span className="spacer" />
+                <button className="icon-btn" title="Expand all" onClick={() => store.setAllOpen(true)}>⊞</button>
+                <button className="icon-btn" title="Collapse all" onClick={() => store.setAllOpen(false)}>⊟</button>
+              </>
             )}
           </div>
-        </div>
+          {tab === 'log' ? <LogView />
+            : store.nodeCount === 0 ? <div className="empty">{emptyText}</div>
+              : <TreeView filter={filter} selected={selected} onSelect={setSelected} />}
+        </section>
 
-        {/* Resizer Bar 2 */}
-        <div className="resizer" onMouseDown={startResizingRight}></div>
+        <div className="resizer" onMouseDown={startResize('right')} />
 
-        {/* Right Panel: Node Inspector */}
-        <div className="ffig-main-container-right" style={{ width: rightWidth }}>
-          <div className="ffig-main-container-top-header-container">
-            <span className="ffig-main-container-top-header">Node Inspector</span>
-          </div>
+        <aside className="pane" style={{ width: widths.right }}>
+          <div className="pane-title">Details</div>
+          <Inspector node={selected} baseUrl={cfg.url} onNotice={(text) => setNotice({ kind: 'info', text })} />
+        </aside>
+      </main>
 
-          <div style={{ padding: '20px', flex: 1, overflowY: 'auto' }}>
-            {selectedNode ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-                <div className="inspector-card">
+      <StatusBar />
 
-                  <div className="inspector-label">Path</div>
-                  <div className="inspector-value">{selectedNode.path}</div>
-
-                  <div className="inspector-label mt">Status</div>
-                  <div
-                    className="inspector-value status"
-                    style={{
-                      color: selectedNode.status === 0 ? 'var(--ghost-text)' :
-                        selectedNode.status >= 400 ? 'var(--status-4xx)' :
-                          selectedNode.status >= 300 ? 'var(--status-3xx)' : 'var(--status-2xx)'
-                    }}
-                  >
-                    {selectedNode.status === 0 ? 'Ghost Node' : `${selectedNode.status} ${getHttpStatusText(selectedNode.status)}`}
-                  </div>
-
-                  <div className="inspector-label mt">Size</div>
-                  <div className="inspector-value">{selectedNode.size.toLocaleString()} bytes</div>
-
-                </div>
-
-                <button className="inspector-btn" onClick={handleOpenBrowser}>
-                  Open in Browser
-                </button>
-                <button className="inspector-btn" onClick={handleCopyUrl}>
-                  Copy URL
-                </button>
-              </div>
+      {modal && (
+        <div className="modal-backdrop" onClick={() => setModal(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            {modal === 'about' ? (
+              <>
+                <h2>FFIG</h2>
+                <p>A fast web content fuzzer. This window is a front end for <code>ffig_core</code>, which does the work.</p>
+                <p className="dim">Only scan systems you own or have permission to test.</p>
+              </>
             ) : (
-              <div style={{ color: 'var(--ghost-text)', textAlign: 'center', marginTop: '40px', fontStyle: 'italic' }}>
-                Select a node in the tree to inspect details.
-              </div>
+              <>
+                <h2>Keyboard shortcuts</h2>
+                <dl className="keys">
+                  <dt>Ctrl+Enter</dt><dd>Start the scan</dd>
+                  <dt>Ctrl+F</dt><dd>Filter results</dd>
+                  <dt>↑ ↓</dt><dd>Move through results</dd>
+                  <dt>← →</dt><dd>Collapse or expand a directory</dd>
+                  <dt>Ctrl + / Ctrl -</dt><dd>Zoom in or out by 10%</dd>
+                  <dt>Ctrl 0</dt><dd>Reset zoom</dd>
+                  <dt>F11</dt><dd>Fullscreen</dd>
+                </dl>
+              </>
             )}
-          </div>
-        </div>
-
-      </div>
-
-      {/* --- BOTTOM TELEMETRY FOOTER --- */}
-      <div className="ffig-bottom-container" style={{ borderTop: '1px solid var(--ghost-text)' }}>
-
-        {/* Left: RPS Speed */}
-        <div className="telemetry-footer-stats">
-          <span className="telemetry-text-brand">FFIG Core v1.0</span>
-          <span className="telemetry-text-speed">  {stats.rps.toLocaleString()} RPS</span>
-        </div>
-
-        {/* Mid: Loading Bar */}
-        <div className="telemetry-footer-bar-container">
-          <span className="telemetry-text-muted">
-            Jobs: {stats.jobs.toLocaleString()} / {stats.totalJobs.toLocaleString()}
-          </span>
-          <div className="progress-bar-bg">
-            <div className="progress-bar-fill" style={{ width: `${(stats.jobs / stats.totalJobs) * 100}%` }}></div>
-          </div>
-        </div>
-
-        {/* Right: ETA & Execution Time */}
-        <div className="telemetry-footer-eta">
-          <span className="telemetry-text-muted">Exec Time: {stats.execTime}</span>
-        </div>
-      </div>
-
-      {/* --- NATIVE UI OVERLAY: REMOVE WORDLIST MODAL --- */}
-      {showRemoveModal && (
-        <div className="ffig-modal-overlay" onClick={() => setShowRemoveModal(false)}>
-          <div className="ffig-modal-container" onClick={(e) => e.stopPropagation()}>
-
-            <div className="ffig-modal-header">
-              <span>Active Wordlists (Click to Remove)</span>
-              <button className="ffig-modal-close" onClick={() => setShowRemoveModal(false)}>✕</button>
-            </div>
-
-            <div className="ffig-modal-list">
-              {wordlists.length === 0 ? (
-                <div className="ffig-modal-empty">No wordlists loaded.</div>
-              ) : (
-                wordlists.map((wl, idx) => {
-                  return (
-                    <div
-                      key={idx}
-                      className="ffig-modal-list-item"
-                      onClick={() => removeWordlist(wl.tag)}
-                      title={wl.path} // Hover shows the full absolute path
-                    >
-                      <span className="file-name">{wl.name} <span style={{ color: 'var(--status-2xx)' }}>:{wl.tag}</span></span>
-                      <span className="file-path">{wl.path}</span>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
+            <button className="btn" onClick={() => setModal(null)}>Close</button>
           </div>
         </div>
       )}

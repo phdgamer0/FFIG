@@ -248,6 +248,43 @@ private:
 private:
   std::atomic<size_t> job_index;
 
+  // --- live mode (-l): newline-delimited JSON events on stdout ---
+private:
+  std::string live_buf_; // pending event lines, guarded by print_mutex
+
+private:
+  std::atomic<size_t> wave_total_{0}; // jobs in the running wave
+
+private:
+  std::atomic<size_t> done_before_{0}; // jobs finished in earlier waves
+
+private:
+  std::atomic<size_t> hit_count_{0};
+
+private:
+  std::atomic<size_t> dropped_{0}; // requests abandoned after repeated errors
+
+public:
+  /*
+   *@brief "Counts a request that was given up on after repeated failures."
+   */
+  void note_dropped() { dropped_.fetch_add(1, std::memory_order_relaxed); }
+
+public:
+  size_t dropped() const { return dropped_.load(std::memory_order_relaxed); }
+
+private:
+  /*
+   *@brief "Queues a log event for the live stream."
+   */
+  void live_log(std::string_view msg);
+
+private:
+  /*
+   *@brief "Writes queued live events plus a progress line and flushes."
+   */
+  void live_flush(bool final_line);
+
 public:
   /*
    *@brief "Initializes the Fuzzer instance."

@@ -150,8 +150,10 @@ private:
         continue;
       slot.state = SlotState::Pending;
       // A graceful shutdown (GOAWAY) is not the jobs' fault.
-      if (penalize_ && ++slot.retries > 3)
+      if (penalize_ && ++slot.retries > 3) {
         release(i);
+        parent_->note_dropped();
+      }
     }
     broken_ = false;
     goaway_ = false;
@@ -353,6 +355,7 @@ private:
       slot.state = SlotState::Pending;
       if (error_code != NGHTTP2_REFUSED_STREAM && ++slot.retries > 3) {
         release(i);
+        parent_->note_dropped();
         fill();
         return;
       }

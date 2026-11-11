@@ -3,6 +3,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -88,11 +89,33 @@ private:
     return segments;
   }
 
+public:
+  // Appends s to out as the inside of a JSON string. Paths come from the
+  // wordlist and the target, so quotes, backslashes and control bytes all
+  // turn up.
+  static void json_escape(std::string_view s, std::string &out) {
+    static const char hex[] = "0123456789abcdef";
+    for (unsigned char c : s) {
+      if (c == '"' || c == '\\') {
+        out += '\\';
+        out += static_cast<char>(c);
+      } else if (c < 0x20) {
+        out += "\\u00";
+        out += hex[c >> 4];
+        out += hex[c & 15];
+      } else {
+        out += static_cast<char>(c);
+      }
+    }
+  }
+
 private:
   void serialize_node(Node *node, const std::string &name,
                       std::stringstream &ss) {
+    std::string escaped;
+    json_escape(name, escaped);
     ss << "{";
-    ss << "\"name\":\"" << name << "\",";
+    ss << "\"name\":\"" << escaped << "\",";
     ss << "\"is_hit\":" << (node->is_hit ? "true" : "false") << ",";
     ss << "\"status\":" << node->status_code << ",";
     ss << "\"size\":" << node->content_length << ",";

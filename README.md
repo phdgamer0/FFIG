@@ -9,7 +9,7 @@ FFIG is a web content fuzzer written in C++. It does the same job as ffuf and fe
 There are two parts:
 
 - `ffig_core`, the command-line engine. This is the part that works today and the part this README is mostly about.
-- FFIG Desktop, a Tauri/React app in `frontend/` that drives the engine and draws the discovered site as a tree while the scan runs. It is still in development.
+- FFIG Desktop, a Tauri/React app in `frontend/` that drives the engine and draws the discovered site as a tree while the scan runs. It is still in development; `frontend/README.md` has the build steps.
 
 ## Why another fuzzer
 
@@ -190,7 +190,7 @@ ffig_core -u https://target.example/USER/FILE -w users.txt:USER -w files.txt:FIL
 | `-M, --mutator` | Hash each word before sending (`md5`, `sha256`, ...) |
 | `-x, --proxy` | HTTP proxy |
 | `-T, --timeout` | Seconds before a silent connection is dropped (default 10) |
-| `-l, --live` | Emit JSON as results arrive, for the desktop app |
+| `-l, --live` | Print one JSON event per line (hits, progress, log) instead of text, for the desktop app |
 
 Two things worth knowing. Sizes are header plus body bytes on HTTP/1.1 and body bytes only on HTTP/2, because HTTP/2 headers are compressed and have no meaningful size. And when a directory turns out to have an index listing, FFIG reads the links out of it and skips brute-forcing that directory.
 
@@ -210,8 +210,7 @@ Rust is fast and feroxbuster is the proof. Every benchmark like this one eventua
 
 ## Roadmap
 
-- Desktop app: live tree view, search, filters, saved workspaces
-- A counter for requests that were dropped after repeated failures
+- Desktop app: saved workspaces, request and response preview
 - TLS session reuse on reconnect
 - HTTP/2 through proxies
 - Repeat the nginx and Apache benchmarks on a bigger server, and find out why HTTP/2 is slow on Apache

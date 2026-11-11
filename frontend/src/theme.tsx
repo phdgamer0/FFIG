@@ -14,6 +14,7 @@ export interface Theme {
   readonly _2xxTextColor: color;
   readonly _3xxTextColor: color;
   readonly _4xxTextColor: color;
+  readonly _5xxTextColor: color;
 }
 export const THEMES: Record<string, Theme> = {
   HighContrast: {
@@ -30,7 +31,8 @@ export const THEMES: Record<string, Theme> = {
     GhostTextColor: "#555555",
     _2xxTextColor: "#00ff00", // 200 OK (Green)
     _3xxTextColor: "#eab308", // 301 Redirect (Yellow)
-    _4xxTextColor: "#ef4444"  // 403 Forbidden (Red)
+    _4xxTextColor: "#ef4444",  // 403 Forbidden (Red)
+    _5xxTextColor: "#d946ef"  // 5xx server errors
   },
   AiSlop: {
     Name: "Ai Slop",
@@ -46,7 +48,8 @@ export const THEMES: Record<string, Theme> = {
     GhostTextColor: "#747c87",
     _2xxTextColor: "#75e0ba", // 200 OK (Green)
     _3xxTextColor: "#fcdf95", // 301 Redirect (Yellow)
-    _4xxTextColor: "#f88181"  // 403 Forbidden (Red)
+    _4xxTextColor: "#f88181",  // 403 Forbidden (Red)
+    _5xxTextColor: "#d8a6f5"  // 5xx server errors
   },
   WindowsLight: {
     Name: "Windows XP Luna",
@@ -62,7 +65,8 @@ export const THEMES: Record<string, Theme> = {
     GhostTextColor: "#808080",
     _2xxTextColor: "#008000",
     _3xxTextColor: "#eab308",
-    _4xxTextColor: "#ff0000"
+    _4xxTextColor: "#ff0000",
+    _5xxTextColor: "#9333ea"  // 5xx server errors
   },
   WindowsDark: {
     Name: "Windows XP Royale",
@@ -78,7 +82,8 @@ export const THEMES: Record<string, Theme> = {
     GhostTextColor: "#6b6b6b",
     _2xxTextColor: "#4ade80",
     _3xxTextColor: "#facc15",
-    _4xxTextColor: "#f87171"
+    _4xxTextColor: "#f87171",
+    _5xxTextColor: "#c084fc"  // 5xx server errors
   }
 };
 

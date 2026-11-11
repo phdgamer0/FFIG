@@ -1,5 +1,7 @@
 #include "fuzzer.hpp"
 #include "h2_session.hpp"
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <type_traits>
@@ -177,8 +179,10 @@ private:
       } else {
         // Blame the job whose response (or connection) we were waiting for.
         Slot &front = slots_[head_];
-        if (++front.retries > 3)
+        if (++front.retries > 3) {
           head_++; // give up on it
+          parent_->note_dropped();
+        }
       }
     }
     reset_connection();
@@ -780,6 +784,33 @@ void Fuzzer::execute_fuzzing() {
     config_.http2 = false;
   }
 
+  // Live mode: a reporter thread writes queued hit lines and a progress line
+  // ten times a second. Hits are never flushed one by one, so a scan where
+  // everything matches costs ten writes a second instead of one per hit.
+  std::atomic<bool> live_stop{false};
+  std::thread reporter;
+  wave_total_ = total_jobs_;
+  if (config_.live_mode) {
+    reporter = std::thread([this, &live_stop] {
+      while (!live_stop.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        live_flush(false);
+      }
+    });
+  }
+  struct LiveGuard {
+    Fuzzer *f;
+    std::atomic<bool> &stop;
+    std::thread &th;
+    ~LiveGuard() {
+      stop = true;
+      if (th.joinable()) {
+        th.join();
+        f->live_flush(true);
+      }
+    }
+  } live_guard{this, live_stop, reporter};
+
   bool skip_root = false;
   run_auto_filter_sync("", skip_root);
   if (skip_root)
@@ -865,8 +896,10 @@ void Fuzzer::execute_fuzzing() {
 
       wave_prefixes_.push_back(base_dir);
     }
+    done_before_ += total_jobs_;
     total_jobs_ = template_count_ * wave_prefixes_.size();
     job_index = 0;
+    wave_total_ = total_jobs_;
     wave++;
   }
 }
@@ -911,6 +944,7 @@ void Fuzzer::register_hit(const std::string &path, int status, size_t size) {
     return;
 
   results_trie.insert(path, status, size);
+  hit_count_.fetch_add(1, std::memory_order_relaxed);
 
   if (config_.recursion && (status == 301 || status == 302 || status == 403)) {
     int current_depth = std::count(path.begin(), path.end(), '/');
@@ -922,8 +956,46 @@ void Fuzzer::register_hit(const std::string &path, int status, size_t size) {
 
   if (config_.live_mode) {
     std::lock_guard<std::mutex> lock(print_mutex);
-    std::cout << get_final_json() << "\n";
+    live_buf_ += "{\"t\":\"hit\",\"path\":\"";
+    Trie::json_escape(path, live_buf_);
+    live_buf_ += "\",\"status\":";
+    live_buf_ += std::to_string(status);
+    live_buf_ += ",\"size\":";
+    live_buf_ += std::to_string(size);
+    live_buf_ += "}\n";
   }
+}
+
+void Fuzzer::live_log(std::string_view msg) {
+  std::lock_guard<std::mutex> lock(print_mutex);
+  live_buf_ += "{\"t\":\"log\",\"msg\":\"";
+  Trie::json_escape(msg, live_buf_);
+  live_buf_ += "\"}\n";
+}
+
+void Fuzzer::live_flush(bool final_line) {
+  std::string out;
+  {
+    std::lock_guard<std::mutex> lock(print_mutex);
+    out.swap(live_buf_);
+  }
+  // job_index runs past the end while workers drain, so clamp it. It counts
+  // requests handed out, which leads requests answered by at most one batch
+  // per connection.
+  size_t wave_total = wave_total_.load(std::memory_order_relaxed);
+  size_t base = done_before_.load(std::memory_order_relaxed);
+  size_t done = final_line
+                    ? base + wave_total
+                    : base + std::min(job_index.load(std::memory_order_relaxed),
+                                      wave_total);
+  out += final_line ? "{\"t\":\"done\"" : "{\"t\":\"prog\"";
+  out += ",\"done\":" + std::to_string(done);
+  out += ",\"total\":" + std::to_string(base + wave_total);
+  out += ",\"hits\":" + std::to_string(hit_count_.load());
+  out += ",\"dropped\":" + std::to_string(dropped_.load());
+  out += "}\n";
+  std::fwrite(out.data(), 1, out.size(), stdout);
+  std::fflush(stdout);
 }
 
 std::string Fuzzer::get_final_json() { return results_trie.to_json(); }
@@ -1019,7 +1091,10 @@ void Fuzzer::run_auto_filter_sync(const std::string &base_dir,
     if (sync_connect_and_read(dir_req, resp)) {
       if (resp.find("Index of /") != std::string::npos ||
           resp.find("<title>Index of") != std::string::npos) {
-        if (!config_.live_mode) {
+        if (config_.live_mode) {
+          live_log("Directory listing at /" + base_dir +
+                   ": took its links, skipped fuzzing it");
+        } else {
           std::cout << "=> Directory listing for /"
                     << (base_dir.empty() ? "" : base_dir)
                     << " (extracting links and skipping fuzzing)\n";
@@ -1091,7 +1166,11 @@ void Fuzzer::run_auto_filter_sync(const std::string &base_dir,
           std::lock_guard<std::mutex> lock(queue_mutex);
           if (dynamic_f_sizes.find(total_size) == dynamic_f_sizes.end()) {
             dynamic_f_sizes.insert(total_size);
-            if (!config_.live_mode) {
+            if (config_.live_mode) {
+              live_log("Auto-filter: /" + base_dir + " answers unknown paths with " +
+                       std::to_string(status) + " (" + std::to_string(total_size) +
+                       " bytes); hiding responses of that size");
+            } else {
               std::cout << status << "      " << config_.method
                         << "        -l       -w      " << total_size
                         << "c Auto-filtering found " << status
