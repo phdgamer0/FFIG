@@ -4,7 +4,7 @@
     <img width="50%" height="50%" alt="FFIG logo" src="https://github.com/user-attachments/assets/75d0d8da-c894-4338-8d91-7c7104e5e331" />
 </div>
 
-FFIG is a web content fuzzer written in C++. It does the same job as ffuf and feroxbuster: take a wordlist, throw it at a URL, tell you what exists. It does that job with a lot less CPU, and on a real network it can be around 40 to 60 times faster, because it sends many requests per round trip instead of one.
+FFIG is a web content fuzzer written in C++. It does the same job as ffuf and feroxbuster: take a wordlist, throw it at a URL, tell you what exists. It does that job with a lot less CPU, and against real nginx and Apache servers over the internet it was 10 to 20 times faster in our tests, because it sends many requests per round trip instead of one.
 
 There are two parts:
 
@@ -38,6 +38,21 @@ Localhost benchmarks flatter everybody, so this one puts a proxy in the path tha
 The first row is the honest one to start with. With default settings FFIG is exactly as fast as everything else here, about 940 requests per second. Once latency dominates, throughput is connections divided by round-trip time and no amount of clever C++ changes the arithmetic. What changes it is putting more than one request into each round trip, which is what `-p` (HTTP/1.1 pipelining) and `--http2` (multiplexing) do. ffuf and feroxbuster both speak HTTP/2 here, but each worker still waits for its answer before asking the next question, so they stay at 950.
 
 Over plain HTTP with the same delay, `--http2` finishes the list in 0.35 s (59.9x ffuf) and `-p 64` in 0.43 s.
+
+### Against real nginx and Apache
+
+The simulation above uses a test server that never gets tired. This one uses stock nginx and Apache from the Ubuntu 24.04 packages, with their default limits, on the smallest free Oracle Cloud instance (a fraction of one core, 1 GB of RAM) in Milan. The client was a laptop on a home connection. 20,000 words, 40 connections, one run per cell, so treat differences of a few seconds as noise.
+
+| Target | ffig | ffig `-p 16` | ffig `-p 64` | ffig `--http2` | ffuf | feroxbuster |
+|---|---|---|---|---|---|---|
+| nginx, HTTPS | 37.0 s | 3.5 s | 2.7 s | 2.3 s | 35.3 s | 38.6 s |
+| nginx, HTTP | 51.1 s | 3.5 s | 2.0 s | n/a | 43.1 s | 59.5 s |
+| Apache, HTTPS | 37.6 s | 5.2 s | 3.9 s | 7.4 s | 37.3 s | 37.9 s |
+| Apache, HTTP | 49.8 s | 4.4 s | 3.0 s | 6.2 s | 50.5 s | 51.3 s |
+
+Every cell found both known paths, including a 100 KB page. Full numbers are in [benchmarks/results-remote.md](benchmarks/results-remote.md).
+
+The best FFIG mode beat ffuf by 15x on nginx over HTTPS, 21x on nginx over HTTP, 10x on Apache over HTTPS and 17x on Apache over HTTP. That is well short of the 40x in the simulation. I have not pinned down why; a server with a sliver of one core is the obvious suspect, and Apache hangs up after 100 requests per connection by default, which means a lot of reconnecting. Two other things are worth noticing. With default flags FFIG is no faster than anything else, and on nginx over HTTP it was slower than ffuf in this run. And on Apache, pipelining beat HTTP/2 by about a factor of two, which I did not expect and have not explained.
 
 ### Raw engine speed
 
@@ -95,7 +110,7 @@ Separately, a run that matches every status code on the 1M list accounts for all
 
 ### What these numbers do not tell you
 
-All of this ran on localhost against test servers written for the purpose. Nothing here was measured against nginx, Apache or a CDN. Pipelining in particular depends on the server: some cap how many requests they will take per connection, some ignore pipelined requests entirely. FFIG notices a server that closes instead of answering and falls back to one request at a time on that connection, but try `-p 8` on a machine you own before trusting `-p 64` anywhere. HTTP/2 is the safer way to get the same effect, since it is something servers support on purpose.
+Apart from the nginx and Apache section, all of this ran on localhost against test servers written for the purpose. The real-server test is one small machine, one network path and one run per cell, and nothing here was measured against a CDN or anything with a WAF or rate limiter in front of it. Pipelining in particular depends on the server: some cap how many requests they will take per connection, some ignore pipelined requests entirely. FFIG notices a server that closes instead of answering and falls back to one request at a time on that connection, but try `-p 8` on a machine you own before trusting `-p 64` anywhere. HTTP/2 is the safer way to get the same effect, since it is something servers support on purpose.
 
 ## How it gets the speed
 
@@ -199,7 +214,7 @@ Rust is fast and feroxbuster is the proof. Every benchmark like this one eventua
 - A counter for requests that were dropped after repeated failures
 - TLS session reuse on reconnect
 - HTTP/2 through proxies
-- Benchmarks against real nginx and Apache instead of test servers
+- Repeat the nginx and Apache benchmarks on a bigger server, and find out why HTTP/2 is slow on Apache
 - Rate limiting
 
 ## License
