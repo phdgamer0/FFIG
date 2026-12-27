@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Yazdan Samari
 // Minimal fast HTTP/HTTPS target for fuzzer benchmarks. Unlike the aiohttp
 // mock server (~15k req/s, which makes every fuzzer look identical), this one
 // serves several hundred thousand req/s so the client is the bottleneck.

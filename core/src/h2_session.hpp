@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Yazdan Samari
 #pragma once
 // HTTP/2 session. Included by fuzzer.cpp only (it needs Fuzzer's internals).
 //
@@ -7,9 +9,80 @@
 // flow control are nghttp2's job; this class feeds it bytes and jobs.
 
 #include "fuzzer.hpp"
+#include <charconv>
 #include <cstring>
 #include <nghttp2/nghttp2.h>
+#include <sys/types.h>
 #include <type_traits>
+
+// nghttp2 1.60 introduced nghttp2_ssize and the "2" variants of these calls.
+// Ubuntu 24.04 and Debian 12 ship older versions, where the plain names do the
+// same thing.
+#if NGHTTP2_VERSION_NUM < 0x013c00
+using nghttp2_ssize = ssize_t;
+using nghttp2_data_provider2 = nghttp2_data_provider;
+#define nghttp2_submit_request2 nghttp2_submit_request
+#define nghttp2_session_mem_send2 nghttp2_session_mem_send
+#define nghttp2_session_mem_recv2 nghttp2_session_mem_recv
+#endif
+
+// Header list of one request. The entries of `nv` point into the other members
+// and into the path they were built from.
+struct Fuzzer::H2Head {
+  std::vector<std::string> lines;
+  std::string authority;
+  char length[24];
+  std::vector<nghttp2_nv> nv;
+
+  void add(std::string_view name, std::string_view value) {
+    nv.push_back({reinterpret_cast<uint8_t *>(const_cast<char *>(name.data())),
+                  reinterpret_cast<uint8_t *>(const_cast<char *>(value.data())),
+                  name.size(), value.size(), NGHTTP2_NV_FLAG_NONE});
+  }
+};
+
+inline void Fuzzer::build_h2_head(H2Head &head, const Auth &auth,
+                                  const std::string_view *words,
+                                  const std::string &path,
+                                  size_t body_size) const {
+  // Not allowed in HTTP/2, or supplied by us.
+  auto is_connection_header = [](std::string_view name) {
+    return name == "host" || name == "connection" || name == "keep-alive" ||
+           name == "proxy-connection" || name == "transfer-encoding" ||
+           name == "upgrade" || name == "content-length";
+  };
+
+  head.nv.clear();
+  head.add(":method", config_.method);
+  head.add(":scheme", config_.is_https ? "https" : "http");
+  head.authority.clear();
+  expand(h2_authority_, head.authority, words);
+  head.add(":authority", head.authority);
+  head.add(":path", path);
+
+  head.lines.resize(auth.headers.size());
+  for (size_t h = 0; h < auth.headers.size(); ++h) {
+    std::string &line = head.lines[h];
+    line.clear();
+    expand(auth.headers[h], line, words);
+    size_t colon = line.find(':');
+    if (colon == std::string::npos || colon == 0)
+      continue;
+    for (size_t k = 0; k < colon; ++k) // HTTP/2 wants lowercase names
+      line[k] =
+          static_cast<char>(std::tolower(static_cast<unsigned char>(line[k])));
+    std::string_view name(line.data(), colon);
+    std::string_view value(line.data() + colon + 1, line.size() - colon - 1);
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+      value.remove_prefix(1);
+    if (!is_connection_header(name))
+      head.add(name, value);
+  }
+  if (body_size > 0) {
+    int n = snprintf(head.length, sizeof(head.length), "%zu", body_size);
+    head.add("content-length", std::string_view(head.length, n));
+  }
+}
 
 template <typename Stream> class Fuzzer::H2SessionImpl {
   static constexpr bool kIsTls = !std::is_same_v<Stream, tcp::socket>;
@@ -25,10 +98,16 @@ template <typename Stream> class Fuzzer::H2SessionImpl {
     std::string body;
     size_t body_off = 0;
     std::string location;
+    int32_t stream_id = 0;
     int status = 0;
     size_t size = 0; // response body bytes
+    std::optional<size_t> length; // Content-Length, if the server sent one
+    bool in_body = false;         // final response head received
+    bool body_timed_out = false;  // gave up on the body, head is usable
+    std::chrono::steady_clock::time_point body_start;
     int redirects = 0;
     int retries = 0;
+    unsigned login = 0;   // login it was sent with
   };
 
   struct SessionDeleter {
@@ -36,11 +115,11 @@ template <typename Stream> class Fuzzer::H2SessionImpl {
   };
 
 public:
-  H2SessionImpl(boost::asio::io_context &ioc, Fuzzer *parent)
-      : ioc_(ioc), timer_(ioc), parent_(parent),
+  H2SessionImpl(boost::asio::io_context &ioc, Fuzzer *parent, Target &target,
+                Siblings &)
+      : ioc_(ioc), timer_(ioc), parent_(parent), target_(target),
         words_(parent->wordlists_.size()),
-        slots_(static_cast<size_t>(parent->h2_streams_)),
-        header_scratch_(parent->header_tmpls_.size()) {
+        slots_(static_cast<size_t>(parent->h2_streams_)) {
     free_.reserve(slots_.size());
     for (size_t i = slots_.size(); i-- > 0;)
       free_.push_back(static_cast<uint32_t>(i));
@@ -51,10 +130,10 @@ public:
   H2SessionImpl &operator=(const H2SessionImpl &) = delete;
 
   void start() {
-    last_activity_ = std::chrono::steady_clock::now();
+    last_progress_ = std::chrono::steady_clock::now();
     start_timeout_heartbeat();
     boost::asio::async_connect(
-        lowest_layer(), parent_->resolved_endpoints_,
+        lowest_layer(), target_.endpoints,
         [this](const boost::system::error_code &ec, const tcp::endpoint &) {
           on_connect(ec);
         });
@@ -65,6 +144,7 @@ private:
   std::optional<Stream> stream_;
   boost::asio::steady_timer timer_;
   Fuzzer *parent_;
+  Target &target_;
   std::unique_ptr<nghttp2_session, SessionDeleter> h2_;
 
   std::vector<std::string_view> words_; // scratch: one job's word per list
@@ -73,8 +153,7 @@ private:
   std::vector<uint32_t> free_; // indices of Free slots
   size_t active_ = 0;          // slots with an open stream
 
-  std::vector<std::string> header_scratch_;
-  std::vector<nghttp2_nv> nv_;
+  H2Head head_;
 
   char buffer_[16384];
   std::string out_;      // bytes handed to async_write
@@ -84,7 +163,10 @@ private:
   bool penalize_ = false;
   bool goaway_ = false; // no new streams on this connection
   bool done_ = false;
-  std::chrono::steady_clock::time_point last_activity_;
+  // Last time a response head arrived or a stream finished. Body data does not
+  // count: each body has its own limit, so a trickling one can't keep the
+  // connection alive.
+  std::chrono::steady_clock::time_point last_progress_;
 
   size_t owned() const { return slots_.size() - free_.size(); }
 
@@ -110,19 +192,38 @@ private:
   }
 
   void start_timeout_heartbeat() {
-    timer_.expires_after(std::chrono::seconds(parent_->config_.timeout));
+    timer_.expires_after(std::chrono::seconds(1));
     timer_.async_wait([this](const boost::system::error_code &ec) {
       if (ec || done_)
         return;
-      auto now = std::chrono::steady_clock::now();
-      if (now - last_activity_ >=
-          std::chrono::seconds(parent_->config_.timeout)) {
+      const auto now = std::chrono::steady_clock::now();
+      const auto limit = std::chrono::seconds(parent_->config_.timeout);
+
+      bool reading_bodies = false;
+      bool cancelled = false;
+      for (Slot &slot : slots_) {
+        if (slot.state != SlotState::Active || !slot.in_body ||
+            slot.body_timed_out)
+          continue;
+        if (now - slot.body_start < limit) {
+          reading_bodies = true;
+          continue;
+        }
+        slot.body_timed_out = true;
+        cancelled = true;
+        nghttp2_submit_rst_stream(h2_.get(), NGHTTP2_FLAG_NONE, slot.stream_id,
+                                  NGHTTP2_CANCEL);
+      }
+
+      if (!reading_bodies && !cancelled && now - last_progress_ >= limit) {
         // Only close: the outstanding operation fails and fail() takes over.
         boost::system::error_code ignored;
         lowest_layer().close(ignored);
-      } else {
-        start_timeout_heartbeat();
+        return;
       }
+      start_timeout_heartbeat();
+      if (cancelled)
+        flush();
     });
   }
 
@@ -152,7 +253,7 @@ private:
       // A graceful shutdown (GOAWAY) is not the jobs' fault.
       if (penalize_ && ++slot.retries > 3) {
         release(i);
-        parent_->note_dropped();
+        parent_->note_dropped(slot.job);
       }
     }
     broken_ = false;
@@ -233,8 +334,8 @@ private:
       finish();
       return;
     }
-    flush();
     do_read();
+    flush();
   }
 
   // ---- jobs ------------------------------------------------------------------
@@ -257,9 +358,7 @@ private:
     slot.job = idx;
     slot.redirects = 0;
     slot.retries = 0;
-    parent_->resolve_job(idx, words_.data(), prefix_);
-    slot.path.clear();
-    parent_->expand(parent_->path_tmpl_c_, slot.path, words_.data(), prefix_);
+    parent_->render_path(idx, words_.data(), slot.path);
     return true;
   }
 
@@ -273,75 +372,42 @@ private:
     }
   }
 
-  static nghttp2_nv make_nv(std::string_view name, std::string_view value) {
-    return {reinterpret_cast<uint8_t *>(const_cast<char *>(name.data())),
-            reinterpret_cast<uint8_t *>(const_cast<char *>(value.data())),
-            name.size(), value.size(), NGHTTP2_NV_FLAG_NONE};
-  }
-
-  static bool is_connection_header(std::string_view name) {
-    return name == "host" || name == "connection" || name == "keep-alive" ||
-           name == "proxy-connection" || name == "transfer-encoding" ||
-           name == "upgrade" || name == "content-length";
-  }
-
   // Opens a stream for slot i. On failure the slot stays Pending and the
   // connection is retired.
   void submit(size_t i) {
     Slot &slot = slots_[i];
     if (goaway_)
       return;
-    parent_->resolve_job(slot.job, words_.data(), prefix_);
-
-    nv_.clear();
-    nv_.push_back(make_nv(":method", parent_->config_.method));
-    nv_.push_back(make_nv(":scheme", kIsTls ? "https" : "http"));
-    nv_.push_back(make_nv(":authority", parent_->h2_authority_));
-    nv_.push_back(make_nv(":path", slot.path));
-
-    for (size_t h = 0; h < header_scratch_.size(); ++h) {
-      std::string &line = header_scratch_[h];
-      line.clear();
-      parent_->expand(parent_->header_tmpls_[h], line, words_.data(), prefix_);
-      size_t colon = line.find(':');
-      if (colon == std::string::npos || colon == 0)
-        continue;
-      for (size_t k = 0; k < colon; ++k) // HTTP/2 wants lowercase names
-        line[k] = static_cast<char>(
-            std::tolower(static_cast<unsigned char>(line[k])));
-      std::string_view name(line.data(), colon);
-      std::string_view value(line.data() + colon + 1, line.size() - colon - 1);
-      while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
-        value.remove_prefix(1);
-      if (is_connection_header(name))
-        continue; // not allowed in HTTP/2 or supplied by us
-      nv_.push_back(make_nv(name, value));
-    }
+    if (parent_->words_outside_path_)
+      parent_->resolve_job(slot.job, words_.data(), prefix_);
 
     slot.body.clear();
-    parent_->expand(parent_->body_tmpl_, slot.body, words_.data(), prefix_);
+    const Auth &auth = *target_.auth.load(std::memory_order_acquire);
+    slot.login = auth.login;
+    parent_->expand(auth.body, slot.body, words_.data());
     slot.body_off = 0;
-    char clen[24];
+    parent_->build_h2_head(head_, auth, words_.data(), slot.path,
+                           slot.body.size());
     nghttp2_data_provider2 provider{};
-    if (!slot.body.empty()) {
-      int n = snprintf(clen, sizeof(clen), "%zu", slot.body.size());
-      nv_.push_back(make_nv("content-length", std::string_view(clen, n)));
-      provider.source.ptr = &slot;
-      provider.read_callback = &read_body;
-    }
+    provider.source.ptr = &slot;
+    provider.read_callback = &read_body;
 
     slot.status = 0;
     slot.size = 0;
+    slot.length.reset();
+    slot.in_body = false;
+    slot.body_timed_out = false;
     slot.location.clear();
 
     int32_t stream_id = nghttp2_submit_request2(
-        h2_.get(), nullptr, nv_.data(), nv_.size(),
+        h2_.get(), nullptr, head_.nv.data(), head_.nv.size(),
         slot.body.empty() ? nullptr : &provider,
         reinterpret_cast<void *>(static_cast<uintptr_t>(i + 1)));
     if (stream_id < 0) {
       goaway_ = true; // e.g. stream ids exhausted; finish up and reconnect
       return;
     }
+    slot.stream_id = stream_id;
     slot.state = SlotState::Active;
     active_++;
   }
@@ -349,13 +415,18 @@ private:
   void stream_closed(size_t i, uint32_t error_code) {
     Slot &slot = slots_[i];
     active_--;
+    last_progress_ = std::chrono::steady_clock::now();
 
-    if (error_code != NGHTTP2_NO_ERROR) {
+    if (slot.body_timed_out) {
+      // We cancelled it ourselves: the status is good, the body was endless or
+      // very slow. Use the announced size, or what came so far.
+      slot.size = slot.length.value_or(slot.size);
+    } else if (error_code != NGHTTP2_NO_ERROR || slot.status == 0) {
       // REFUSED_STREAM means the server never looked at it: free retry.
       slot.state = SlotState::Pending;
       if (error_code != NGHTTP2_REFUSED_STREAM && ++slot.retries > 3) {
         release(i);
-        parent_->note_dropped();
+        parent_->note_dropped(slot.job);
         fill();
         return;
       }
@@ -364,26 +435,25 @@ private:
     }
 
     const int status = slot.status;
+    if (slot.login > 0 && parent_->looks_logged_out(status, slot.location)) {
+      parent_->hold(target_, {slot.path, status, slot.size, slot.job, slot.login},
+                    [] {});
+      release(i);
+      fill();
+      return;
+    }
     const bool is_redirect =
         status == 301 || status == 302 || status == 307 || status == 308;
     if (parent_->config_.follow_redirects && is_redirect &&
         slot.redirects < 5 && !slot.location.empty()) {
       slot.redirects++;
-      if (slot.location.find("http") == 0) {
-        size_t path_start = slot.location.find('/', 8);
-        if (path_start != std::string::npos)
-          slot.path.assign(slot.location, path_start);
-        else
-          slot.path = "/";
-      } else {
-        slot.path = slot.location;
-      }
+      slot.path = resolve_location(slot.path, slot.location);
       slot.state = SlotState::Pending;
       submit(i);
       return;
     }
 
-    parent_->register_hit(slot.path, status, slot.size);
+    parent_->register_hit(slot.path, status, slot.size, slot.job);
     release(i);
     fill();
   }
@@ -416,8 +486,13 @@ private:
         status = status * 10 + (value[i] - '0');
       slot->status = status;
     } else if (namelen == 8 && std::memcmp(name, "location", 8) == 0 &&
-               self->parent_->config_.follow_redirects) {
+               self->parent_->keep_location_) {
       slot->location.assign(reinterpret_cast<const char *>(value), valuelen);
+    } else if (namelen == 14 && std::memcmp(name, "content-length", 14) == 0) {
+      size_t v = 0;
+      const char *p = reinterpret_cast<const char *>(value);
+      if (std::from_chars(p, p + valuelen, v).ec == std::errc())
+        slot->length = v;
     }
     return 0;
   }
@@ -441,8 +516,17 @@ private:
 
   static int on_frame_recv(nghttp2_session *, const nghttp2_frame *frame,
                            void *user_data) {
-    if (frame->hd.type == NGHTTP2_GOAWAY)
-      static_cast<H2SessionImpl *>(user_data)->goaway_ = true;
+    auto *self = static_cast<H2SessionImpl *>(user_data);
+    if (frame->hd.type == NGHTTP2_GOAWAY) {
+      self->goaway_ = true;
+    } else if (frame->hd.type == NGHTTP2_HEADERS) {
+      Slot *slot = self->slot_of(frame->hd.stream_id);
+      if (slot && slot->status >= 200 && !slot->in_body) {
+        slot->in_body = true;
+        slot->body_start = std::chrono::steady_clock::now();
+        self->last_progress_ = slot->body_start;
+      }
+    }
     return 0;
   }
 
@@ -477,8 +561,11 @@ private:
       out_.append(reinterpret_cast<const char *>(data),
                   static_cast<size_t>(n));
     }
-    if (out_.empty())
+    if (out_.empty()) {
+      if (owned() == 0)
+        finish(); // the last stream was cancelled, nothing else will arrive
       return;
+    }
     writing_ = true;
     boost::asio::async_write(
         *stream_, boost::asio::buffer(out_),
@@ -511,7 +598,6 @@ private:
   }
 
   void on_read(std::size_t n) {
-    last_activity_ = std::chrono::steady_clock::now();
     nghttp2_ssize rv = nghttp2_session_mem_recv2(
         h2_.get(), reinterpret_cast<const uint8_t *>(buffer_), n);
     if (rv < 0) {
@@ -526,7 +612,7 @@ private:
       finish();
       return;
     }
+    do_read(); // before flush(), which may tear the connection down
     flush();
-    do_read();
   }
 };

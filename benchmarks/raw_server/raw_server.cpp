@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Yazdan Samari
 // Tiny epoll HTTP/1.1 server (keep-alive + pipelining) for client ceiling tests.
 #include <arpa/inet.h>
 #include <cstdio>

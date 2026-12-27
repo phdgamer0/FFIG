@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Yazdan Samari
 // TCP proxy that adds a fixed one-way delay in each direction, to simulate a
 // remote target on localhost without root (tc netem needs sudo). Unlike the
 // server's -delay flag, this delays bytes, not requests, so it behaves like

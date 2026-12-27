@@ -185,7 +185,7 @@ code {
   border-bottom: 1px solid var(--border);
 }
 .notice.error { background: color-mix(in srgb, var(--status-4xx) 16%, var(--master-bg)); }
-.notice.info { background: color-mix(in srgb, var(--accent) 14%, var(--master-bg)); }
+.notice.info, .notice.update { background: color-mix(in srgb, var(--accent) 14%, var(--master-bg)); }
 .notice span { user-select: text; -webkit-user-select: text; }
 .notice button { background: none; border: none; color: var(--dim); }
 

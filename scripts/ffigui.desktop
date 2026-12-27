@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ffigui
+Comment=Fast web content fuzzer
+Exec="@PREFIX@/bin/ffigui"
+Icon=ffigui
+Categories=Development;Security;Network;
+StartupWMClass=ffigui
+Terminal=false

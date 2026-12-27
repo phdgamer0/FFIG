@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Yazdan Samari
 #pragma once
 
+#include <algorithm>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -48,9 +51,10 @@ public:
     for (const auto &segment : segments) {
       if (segment.empty())
         continue;
-      if (current->children.find(segment) == current->children.end())
-        current->children[segment] = new Node();
-      current = current->children[segment];
+      Node *&child = current->children[segment];
+      if (!child)
+        child = new Node();
+      current = child;
     }
     current->is_hit = true;
     current->status_code = status;
@@ -66,6 +70,15 @@ public:
     std::stringstream ss;
     serialize_node(root, "root", ss);
     return ss.str();
+  }
+
+public:
+  /**
+   * @brief Calls fn(path, status, size) for every hit, sorted by path.
+   */
+  template <typename Fn> void each_hit(Fn fn) {
+    std::lock_guard<std::mutex> lock(trie_mutex);
+    visit(root, "", fn);
   }
 
 private:
@@ -107,6 +120,20 @@ public:
         out += static_cast<char>(c);
       }
     }
+  }
+
+private:
+  template <typename Fn>
+  void visit(const Node *node, const std::string &path, Fn &fn) {
+    if (node->is_hit)
+      fn(path.empty() ? "/" : path, node->status_code, node->content_length);
+    std::vector<const std::string *> names;
+    for (const auto &[name, child] : node->children)
+      names.push_back(&name);
+    std::sort(names.begin(), names.end(),
+              [](const auto *a, const auto *b) { return *a < *b; });
+    for (const std::string *name : names)
+      visit(node->children.at(*name), path + "/" + *name, fn);
   }
 
 private:

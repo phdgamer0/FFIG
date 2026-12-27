@@ -1,0 +1,39 @@
+name: Release
+
+# A tag such as V1.0.0 publishes a release with one archive per distribution.
+# "ffig --update" reads latest.txt and checks its signature.
+on:
+  push:
+    tags: ["V*"]
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    uses: ./.github/workflows/packages.yml
+
+  release:
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ffig-*
+          path: out
+          merge-multiple: true
+      - name: Sign
+        env:
+          SIGNING_KEY: ${{ secrets.FFIG_SIGNING_KEY }}
+        run: scripts/sign-release.sh "${GITHUB_REF_NAME#V}" out
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "ffig ${GITHUB_REF_NAME#V}" \
+            --notes-file RELEASE_NOTES.md out/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

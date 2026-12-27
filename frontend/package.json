@@ -1,12 +1,14 @@
 {
-  "name": "frontend",
+  "name": "ffigui",
   "private": true,
-  "version": "0.0.0",
+  "license": "AGPL-3.0-or-later",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
+    "test": "node --test tests/store.test.ts",
     "preview": "vite preview",
     "tauri": "tauri"
   },

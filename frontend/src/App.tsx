@@ -1,7 +1,8 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Yazdan Samari
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, ReactNode } from 'react';
-import { invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { open as openBrowser } from '@tauri-apps/plugin-shell';
 import { writeTextFile, writeFile } from '@tauri-apps/plugin-fs';
@@ -11,7 +12,7 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { THEMES } from './theme';
 import { Menu, type MenuItem } from './ddmenu';
 import { TreeView } from './TreeView';
-import { store, statusClass, formatSize, STATUS_CLASSES, type Filter, type StatusClass, type TNode } from './store';
+import { store, childrenOf, nodePath, statusClass, formatSize, STATUS_CLASSES, type Filter, type StatusClass, type TNode } from './store';
 import { buildExport, exportExtension, EXPORT_FORMATS, type ExportFormat } from './exporters';
 
 const REPO_URL = 'https://github.com/phdgamer0/FFIG';
@@ -47,6 +48,13 @@ interface Settings {
   filterSizes: string;
   recursion: boolean;
   recursionDepth: string;
+  loginUrl: string;
+  user: string;
+  steps: string;
+  copies: string; // one per line
+  reset: string;
+  triage: string;
+  report: string;
 }
 
 const DEFAULTS: Settings = {
@@ -54,6 +62,7 @@ const DEFAULTS: Settings = {
   connections: '', timeout: '', protocol: 'h1', depth: '', followRedirects: false, proxy: '',
   mutator: '', autoFilter: true, matchCodes: '', filterCodes: '', matchSizes: '', filterSizes: '',
   recursion: false, recursionDepth: '',
+  loginUrl: '', user: '', steps: '', copies: '', reset: '', triage: '', report: '',
 };
 
 function loadJson<T>(key: string, fallback: T): T {
@@ -73,15 +82,16 @@ function saveJson(key: string, value: unknown) {
   }
 }
 
-function headerLines(s: Settings): string[] {
-  return s.headers.split('\n').map((h) => h.trim()).filter(Boolean);
-}
+const lines = (text: string) => text.split('\n').map((l) => l.trim()).filter(Boolean);
+
+// Copies, resets and triage watch single connections, which HTTP/2 shares.
+const watches = (s: Settings) => lines(s.copies).length > 0 || !!s.reset.trim() || !!s.triage;
 
 function buildArgs(s: Settings): string[] {
   const args = ['-u', s.url.trim()];
   for (const w of s.wordlists) args.push('-w', `${w.path}:${w.keyword}`);
   args.push('-m', s.mode, '-X', s.method);
-  for (const h of headerLines(s)) args.push('-H', h);
+  for (const h of lines(s.headers)) args.push('-H', h);
   if (s.data) args.push('-d', s.data);
   if (s.connections) args.push('-t', s.connections);
   if (s.timeout) args.push('-T', s.timeout);
@@ -100,6 +110,15 @@ function buildArgs(s: Settings): string[] {
     args.push('-R');
     if (s.recursionDepth) args.push('-D', s.recursionDepth);
   }
+  if (s.loginUrl.trim()) args.push('-L', s.loginUrl.trim());
+  // Without a colon the engine takes the password from its environment, where
+  // other users of this machine cannot read it.
+  if (s.user) args.push('-U', s.user);
+  if (s.steps) args.push('-q', s.steps);
+  for (const c of lines(s.copies)) args.push('-C', c);
+  if (s.reset.trim()) args.push('-K', s.reset.trim());
+  if (s.triage) args.push('-G', s.triage);
+  if (s.report) args.push('-o', s.report);
   args.push('-l');
   return args;
 }
@@ -118,6 +137,9 @@ function problems(s: Settings): string[] {
   const haystack = `${s.url}\n${s.headers}\n${s.data}`;
   const unused = keywords.filter((k) => k && !haystack.includes(k));
   if (unused.length) out.push(`${unused.join(', ')} does not appear in the URL, headers or data.`);
+  if (s.user.includes(':')) out.push('The user name cannot contain a colon.');
+  if (watches(s) && s.protocol === 'h2') out.push('Copies, resets and crash triage need HTTP/1.1.');
+  if (watches(s) && s.proxy.trim()) out.push('Copies, resets and crash triage cannot be used with a proxy.');
   return out;
 }
 
@@ -138,8 +160,9 @@ function nextKeyword(taken: string[]): string {
 
 // ------------------------------------------------------------ small pieces
 
-function useStoreVersion() {
-  return useSyncExternalStore(store.subscribe, () => store.version);
+// Re-renders the caller only when the selected value changes.
+function useStore<T>(select: () => T): T {
+  return useSyncExternalStore(store.subscribe, select);
 }
 
 function Section({ title, open, onToggle, children }: {
@@ -171,6 +194,24 @@ function Field({ label, flag, hint, children }: {
   );
 }
 
+// A file or directory, chosen in a dialog.
+function PathField({ label, flag, hint, value, onPick, onClear }: {
+  label: string; flag: string; hint: string; value: string; onPick: () => void; onClear: () => void;
+}) {
+  return (
+    <div className="field">
+      <span className="field-label">{label}<code>{flag}</code></span>
+      {value ? (
+        <div className="wordlist" title={value}>
+          <span className="wordlist-name">{value.split(/[/\\]/).pop() || value}</span>
+          <button className="icon-btn" title="Remove" onClick={onClear}>✕</button>
+        </div>
+      ) : <button className="btn" onClick={onPick}>Choose…</button>}
+      <span className="field-hint">{hint}</span>
+    </div>
+  );
+}
+
 function Check({ label, flag, checked, onChange }: {
   label: string; flag?: string; checked: boolean; onChange: (v: boolean) => void;
 }) {
@@ -196,8 +237,8 @@ function formatElapsed(ms: number): string {
 const STATE_LABEL = { idle: 'Ready', running: 'Scanning', done: 'Finished', stopped: 'Stopped', failed: 'Failed' };
 
 function StatusBar() {
-  useStoreVersion();
-  const { state, done, total, hits, dropped, startedAt, finishedAt, rps } = store.stats;
+  useStore(() => store.version);
+  const { state, done, total, hits, dropped, crashes, startedAt, finishedAt, rps } = store.stats;
   const [now, setNow] = useState(0);
 
   // The clock is the only thing that moves between engine updates, and it
@@ -226,6 +267,11 @@ function StatusBar() {
         </span>
       </div>
       <span className="stat"><b>{hits.toLocaleString()}</b> hits</span>
+      {crashes > 0 && (
+        <span className="stat warn" title="Crashes, silence and server errors. The Log tab lists them.">
+          <b>{crashes.toLocaleString()}</b> crashes
+        </span>
+      )}
       {dropped > 0 && (
         <span className="stat warn" title="Requests abandoned after four failed attempts. The results may be incomplete.">
           <b>{dropped.toLocaleString()}</b> failed
@@ -237,14 +283,22 @@ function StatusBar() {
 }
 
 function LogView() {
-  const version = useStoreVersion();
-  const end = useRef<HTMLDivElement>(null);
-  useEffect(() => end.current?.scrollIntoView(), [version]);
+  const version = useStore(() => store.logVersion);
+  const box = useRef<HTMLDivElement>(null);
+  const follow = useRef(true); // off while the user has scrolled up to read
+  useEffect(() => {
+    if (follow.current && box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [version]);
   return (
-    <div className="log">
+    <div
+      className="log"
+      ref={box}
+      onScroll={({ currentTarget: el }) => {
+        follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 20;
+      }}
+    >
       {store.logs.length === 0 && <div className="empty">Nothing logged yet.</div>}
       {store.logs.map((l, i) => <div key={i} className="log-line">{l}</div>)}
-      <div ref={end} />
     </div>
   );
 }
@@ -252,7 +306,7 @@ function LogView() {
 function Inspector({ node, baseUrl, onNotice }: {
   node: TNode | null; baseUrl: string; onNotice: (text: string) => void;
 }) {
-  useStoreVersion();
+  useStore(() => store.treeVersion);
   if (!node) return <div className="empty">Select a result to see its details.</div>;
 
   let origin = '';
@@ -261,32 +315,55 @@ function Inspector({ node, baseUrl, onNotice }: {
   } catch {
     // No usable URL yet; the buttons below are disabled.
   }
-  const fullUrl = origin ? origin + node.path : '';
+  const path = nodePath(node);
+  // Hits found through a header or the body end in " [word]", which is not
+  // part of the path. A real path never contains a space: the engine encodes it.
+  const fullUrl = origin ? origin + path.replace(/ \[.*$/, '') : '';
   const cls = statusClass(node.status);
   const copy = async (text: string) => {
-    await navigator.clipboard.writeText(text);
-    onNotice('Copied.');
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotice('Copied.');
+    } catch (e) {
+      onNotice(`Could not copy: ${e}`);
+    }
   };
 
   return (
     <div className="inspector">
-      <div className="inspector-path">{node.path}</div>
+      <div className="inspector-path">{path}</div>
       <dl>
         <dt>Status</dt>
         <dd className={`s-${cls ?? 'none'}`}>
-          {node.hit ? node.status : 'Not requested directly'}
+          {node.status || 'Not requested directly'}
         </dd>
-        {node.hit && (<><dt>Size</dt><dd>{formatSize(node.size)} <span className="dim">({node.size.toLocaleString()} bytes)</span></dd></>)}
-        {node.children.length > 0 && (<><dt>Contains</dt><dd>{node.children.length.toLocaleString()} entries</dd></>)}
+        {node.status > 0 && (<><dt>Size</dt><dd>{formatSize(node.size)} <span className="dim">({node.size.toLocaleString()} bytes)</span></dd></>)}
+        {node.dir && (<><dt>Contains</dt><dd>{childrenOf(node).length.toLocaleString()} entries</dd></>)}
         {fullUrl && (<><dt>URL</dt><dd className="selectable">{fullUrl}</dd></>)}
       </dl>
       <button className="btn" disabled={!fullUrl} onClick={() => openBrowser(fullUrl).catch((e) => onNotice(String(e)))}>
         Open in browser
       </button>
       <button className="btn" disabled={!fullUrl} onClick={() => copy(fullUrl)}>Copy URL</button>
-      <button className="btn" onClick={() => copy(node.path)}>Copy path</button>
+      <button className="btn" onClick={() => copy(path)}>Copy path</button>
     </div>
   );
+}
+
+function StatusChips({ hidden, onToggle }: {
+  hidden: Set<StatusClass>; onToggle: (c: StatusClass) => void;
+}) {
+  useStore(() => store.treeVersion);
+  return STATUS_CLASSES.map((c) => store.classCounts[c] > 0 && (
+    <button
+      key={c}
+      className={`chip s-${c}${hidden.has(c) ? ' off' : ''}`}
+      title={hidden.has(c) ? `Show ${c} results` : `Hide ${c} results`}
+      onClick={() => onToggle(c)}
+    >
+      {c} <b>{store.classCounts[c].toLocaleString()}</b>
+    </button>
+  ));
 }
 
 // ---------------------------------------------------------------- the app
@@ -302,9 +379,14 @@ export default function App() {
   const [selected, setSelected] = useState<TNode | null>(null);
   const [search, setSearch] = useState('');
   const [hidden, setHidden] = useState<Set<StatusClass>>(new Set());
-  const [notice, setNotice] = useState<{ kind: 'error' | 'info'; text: string } | null>(null);
-  const [modal, setModal] = useState<'about' | 'keys' | null>(null);
+  // An 'info' goes away by itself, the others wait to be closed.
+  const [notice, setNotice] = useState<{ kind: 'error' | 'info' | 'update'; text: string } | null>(null);
+  const [modal, setModal] = useState<'about' | 'keys' | 'uninstall' | null>(null);
+  const [autoUpdate, setAutoUpdate] = useState(() => localStorage.getItem('ffig.autoUpdate') !== 'off');
+  const [forget, setForget] = useState(false);
   const stopped = useRef(false);
+  // Kept out of the settings, which are stored on disk.
+  const [password, setPassword] = useState('');
   const [zoom, setZoom] = useState(() => Number(localStorage.getItem('ffig.zoom')) || 1);
 
   useEffect(() => {
@@ -314,16 +396,20 @@ export default function App() {
   const zoomBy = useCallback((step: number) =>
     setZoom((z) => (step === 0 ? 1 : Math.min(2.5, Math.max(0.5, Math.round((z + step) * 10) / 10)))), []);
 
-  useStoreVersion();
-  const running = store.stats.state === 'running';
+  // Nothing else of the scan is read here, so the form and the menus are not
+  // rendered again for every batch of results.
+  const state = useStore(() => store.stats.state);
+  const hasResults = useStore(() => store.nodeCount > 0);
+  const running = state === 'running';
 
   useEffect(() => saveJson('ffig.settings', cfg), [cfg]);
   useEffect(() => saveJson('ffig.sections', open), [open]);
   useEffect(() => saveJson('ffig.widths', widths), [widths]);
   useEffect(() => localStorage.setItem('ffig.theme', themeKey), [themeKey]);
+  useEffect(() => localStorage.setItem('ffig.autoUpdate', autoUpdate ? 'on' : 'off'), [autoUpdate]);
 
   useEffect(() => {
-    if (!notice || notice.kind === 'error') return;
+    if (notice?.kind !== 'info') return;
     const id = setTimeout(() => setNotice(null), 2500);
     return () => clearTimeout(id);
   }, [notice]);
@@ -332,15 +418,7 @@ export default function App() {
   const toggleSection = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
   const filter: Filter = useMemo(() => ({ text: search, hidden }), [search, hidden]);
 
-  // One listener for the whole life of the window.
-  useEffect(() => {
-    const un = listen<string>('fuzzer-batch', (e) => store.ingest(e.payload));
-    return () => {
-      un.then((f) => f());
-    };
-  }, []);
-
-  const start = useCallback(async (s: Settings) => {
+  const start = useCallback(async (s: Settings, pass = '') => {
     if (store.stats.state === 'running') return;
     const errors = problems(s);
     if (errors.length) {
@@ -353,9 +431,15 @@ export default function App() {
     stopped.current = false;
     const args = buildArgs(s);
     store.begin();
-    store.log(`$ ffig_core ${args.map(shellQuote).join(' ')}`);
+    store.log(`$ ffig ${args.map(shellQuote).join(' ')}`);
+    // A channel per scan keeps the chunks in order, and what is left of an
+    // earlier scan can't end up in this one.
+    const root = store.root;
+    const output = new Channel<string>((chunk) => {
+      if (store.root === root) store.ingest(chunk);
+    });
     try {
-      const code = await invoke<number>('run_fuzzer', { args });
+      const code = await invoke<number>('run_fuzzer', { args, password: pass, output });
       if (stopped.current) store.finish('stopped');
       else if (code === 0) store.finish('done');
       else {
@@ -371,14 +455,39 @@ export default function App() {
 
   const stop = useCallback(() => {
     stopped.current = true;
-    invoke('stop_fuzzer');
+    invoke('stop_fuzzer').catch((e) => setNotice({ kind: 'error', text: String(e) }));
   }, []);
+
+  // Asked for by the user, it also tells when there is nothing new or it failed.
+  const update = useCallback(async (asked: boolean) => {
+    if (asked) setNotice({ kind: 'info', text: 'Looking for a new version…' });
+    try {
+      const result = await invoke<string>('update_app');
+      if (result.startsWith('Updated')) setNotice({ kind: 'update', text: `${result}. Restart the app to use it.` });
+      else if (asked) setNotice({ kind: 'info', text: result });
+    } catch (e) {
+      if (asked) setNotice({ kind: 'error', text: String(e) });
+    }
+  }, []);
+
+  const uninstall = async () => {
+    try {
+      await invoke('uninstall_app', { settingsToo: forget });
+    } catch (e) {
+      setModal(null);
+      setNotice({ kind: 'error', text: String(e) });
+    }
+  };
 
   // Test hook, see autorun_config in src-tauri/src/lib.rs.
   useEffect(() => {
     invoke<string | null>('autorun_config').then(async (raw) => {
-      if (!raw) return;
+      if (!raw) {
+        if (autoUpdate) update(false);
+        return;
+      }
       const a = JSON.parse(raw);
+      if (a.uninstall) return invoke('uninstall_app', { settingsToo: true });
       const s: Settings = {
         ...DEFAULTS, ...a.settings,
         url: a.url,
@@ -398,10 +507,10 @@ export default function App() {
     await w.setFullscreen(!(await w.isFullscreen()));
   };
 
-  const cfgRef = useRef(cfg);
+  const formRef = useRef({ cfg, password });
   useEffect(() => {
-    cfgRef.current = cfg;
-  }, [cfg]);
+    formRef.current = { cfg, password };
+  }, [cfg, password]);
   const focusSearch = useCallback(() => {
     setTab('results');
     requestAnimationFrame(() => document.querySelector<HTMLInputElement>('.search')?.focus());
@@ -413,7 +522,7 @@ export default function App() {
         toggleFullscreen();
       } else if (e.ctrlKey && e.key === 'Enter') {
         e.preventDefault();
-        start(cfgRef.current);
+        start(formRef.current.cfg, formRef.current.password);
       } else if (e.ctrlKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         focusSearch();
@@ -456,6 +565,17 @@ export default function App() {
         return { ...c, wordlists };
       });
       setOpen((o) => ({ ...o, target: true }));
+    } catch (e) {
+      setNotice({ kind: 'error', text: `Could not open the file dialog: ${e}` });
+    }
+  };
+
+  const pick = async (key: 'steps' | 'triage' | 'report') => {
+    try {
+      const path = key === 'report'
+        ? await saveDialog({ title: 'Report file', defaultPath: 'ffig_report.html', filters: [{ name: 'HTML', extensions: ['html'] }] })
+        : await openDialog({ directory: key === 'triage', title: key === 'triage' ? 'Directory for reproducers' : 'Requests to send first' });
+      if (typeof path === 'string') set(key, path);
     } catch (e) {
       setNotice({ kind: 'error', text: `Could not open the file dialog: ${e}` });
     }
@@ -548,7 +668,10 @@ export default function App() {
       items: [
         { name: 'Documentation', onClick: () => { openBrowser(REPO_URL).catch(() => {}); } },
         { name: 'Keyboard shortcuts', onClick: () => setModal('keys') },
-        { name: 'About FFIG', onClick: () => setModal('about') },
+        { name: 'Check for updates', onClick: () => update(true) },
+        { name: `${autoUpdate ? '✓' : ' '} Update automatically`, onClick: () => setAutoUpdate((v) => !v) },
+        { name: 'Uninstall…', onClick: () => setModal('uninstall') },
+        { name: 'About ffigui', onClick: () => setModal('about') },
       ],
     },
   ];
@@ -572,7 +695,6 @@ export default function App() {
   } as CSSProperties;
 
   const warnings = cautions(cfg);
-  const state = store.stats.state;
   const emptyText =
     state === 'idle' ? 'Add a wordlist, enter a URL with FUZZ where the words should go, and press Start.'
       : state === 'running' ? 'Scanning. Nothing has matched yet.'
@@ -595,11 +717,11 @@ export default function App() {
           placeholder="https://target.example/FUZZ"
           value={cfg.url}
           onChange={(e) => set('url', e.target.value)}
-          onKeyDown={(e) => e.key === 'Enter' && start(cfg)}
+          onKeyDown={(e) => e.key === 'Enter' && start(cfg, password)}
         />
         {running
           ? <button className="launch stop" onClick={stop}>Stop</button>
-          : <button className="launch" onClick={() => start(cfg)}>Start</button>}
+          : <button className="launch" onClick={() => start(cfg, password)}>Start</button>}
       </header>
 
       {notice && (
@@ -709,8 +831,37 @@ export default function App() {
           <Section title="Recursion" open={!!open.recursion} onToggle={() => toggleSection('recursion')}>
             <Check label="Scan inside directories that are found" flag="-R" checked={cfg.recursion} onChange={(v) => set('recursion', v)} />
             <Field label="Maximum depth" flag="-D">
-              <input type="number" min={0} placeholder="0" disabled={!cfg.recursion} value={cfg.recursionDepth} onChange={(e) => set('recursionDepth', e.target.value)} />
+              <input type="number" min={1} placeholder="1" disabled={!cfg.recursion} value={cfg.recursionDepth} onChange={(e) => set('recursionDepth', e.target.value)} />
             </Field>
+          </Section>
+
+          <Section title="Login" open={!!open.login} onToggle={() => toggleSection('login')}>
+            <Field label="Login page" flag="-L" hint="Its form is filled in and sent before the scan, and again if the session ends.">
+              <input type="text" placeholder="https://target.example/login" value={cfg.loginUrl} onChange={(e) => set('loginUrl', e.target.value)} />
+            </Field>
+            <div className="row">
+              <Field label="User" flag="-U">
+                <input type="text" autoComplete="off" value={cfg.user} onChange={(e) => set('user', e.target.value)} />
+              </Field>
+              <Field label="Password">
+                <input type="password" autoComplete="off" title="Not saved" value={password} onChange={(e) => setPassword(e.target.value)} />
+              </Field>
+            </div>
+            <PathField label="Steps" flag="-q" value={cfg.steps} onPick={() => pick('steps')} onClear={() => set('steps', '')}
+              hint="A file with requests to send first, separated by ###. {{name}} stands for a value from an earlier answer, also in headers and body." />
+          </Section>
+
+          <Section title="Crashes and report" open={!!open.crashes} onToggle={() => toggleSection('crashes')}>
+            <PathField label="Reproducers" flag="-G" value={cfg.triage} onPick={() => pick('triage')} onClear={() => set('triage', '')}
+              hint="Requests that take the target down, get no answer or cause a 5xx are shortened and saved here as Python scripts." />
+            <Field label="Reset command" flag="-K" hint="Run when the target stops answering. It has to restart the target at $FFIG_HOST:$FFIG_PORT and return.">
+              <input type="text" placeholder="systemctl restart my-app" value={cfg.reset} onChange={(e) => set('reset', e.target.value)} />
+            </Field>
+            <Field label="Copies of the target" flag="-C" hint="host:port, one per line. The scan is divided between them.">
+              <textarea rows={2} placeholder="127.0.0.1:8081" value={cfg.copies} onChange={(e) => set('copies', e.target.value)} />
+            </Field>
+            <PathField label="Report" flag="-o" value={cfg.report} onPick={() => pick('report')} onClear={() => set('report', '')}
+              hint="HTML page with what was tested, for how long, and the results. Overwritten by every scan." />
           </Section>
         </aside>
 
@@ -725,21 +876,15 @@ export default function App() {
             {tab === 'results' && (
               <>
                 <input className="search" type="text" placeholder="Filter by path" value={search} onChange={(e) => setSearch(e.target.value)} />
-                {STATUS_CLASSES.map((c) => store.classCounts[c] > 0 && (
-                  <button
-                    key={c}
-                    className={`chip s-${c}${hidden.has(c) ? ' off' : ''}`}
-                    title={hidden.has(c) ? `Show ${c} results` : `Hide ${c} results`}
-                    onClick={() => setHidden((h) => {
-                      const next = new Set(h);
-                      if (next.has(c)) next.delete(c);
-                      else next.add(c);
-                      return next;
-                    })}
-                  >
-                    {c} <b>{store.classCounts[c].toLocaleString()}</b>
-                  </button>
-                ))}
+                <StatusChips
+                  hidden={hidden}
+                  onToggle={(c) => setHidden((h) => {
+                    const next = new Set(h);
+                    if (next.has(c)) next.delete(c);
+                    else next.add(c);
+                    return next;
+                  })}
+                />
                 <span className="spacer" />
                 <button className="icon-btn" title="Expand all" onClick={() => store.setAllOpen(true)}>⊞</button>
                 <button className="icon-btn" title="Collapse all" onClick={() => store.setAllOpen(false)}>⊟</button>
@@ -747,7 +892,7 @@ export default function App() {
             )}
           </div>
           {tab === 'log' ? <LogView />
-            : store.nodeCount === 0 ? <div className="empty">{emptyText}</div>
+            : !hasResults ? <div className="empty">{emptyText}</div>
               : <TreeView filter={filter} selected={selected} onSelect={setSelected} />}
         </section>
 
@@ -764,11 +909,24 @@ export default function App() {
       {modal && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            {modal === 'about' ? (
+            {modal === 'uninstall' ? (
               <>
-                <h2>FFIG</h2>
-                <p>A fast web content fuzzer. This window is a front end for <code>ffig_core</code>, which does the work.</p>
+                <h2>Uninstall</h2>
+                <p>This removes ffigui and the <code>ffig</code> command from this computer and closes the window. Reports and reproducers you saved stay.</p>
+                <Check label="Delete my settings as well" checked={forget} onChange={setForget} />
+                <button className="btn" disabled={running} onClick={uninstall}>
+                  {running ? 'Stop the scan first' : 'Uninstall'}
+                </button>
+              </>
+            ) : modal === 'about' ? (
+              <>
+                <h2>ffigui</h2>
+                <p>A fast web content fuzzer. This window is a front end for <code>ffig</code>, which does the work.</p>
                 <p className="dim">Only scan systems you own or have permission to test.</p>
+                <p className="dim">
+                  Copyright © 2026 Yazdan Samari. Free software under the GNU AGPL, version 3 or later: you may share and
+                  change it under the same license. It comes with no warranty.
+                </p>
               </>
             ) : (
               <>

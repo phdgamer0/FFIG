@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Yazdan Samari
 """Memory of the desktop app while it shows a scan with many results.
 
 Starts the local test server, launches the app with FFIG_AUTORUN set (see
@@ -16,11 +18,11 @@ words give N results in a three-level tree.
 The app is killed the moment it passes --limit-mb. An earlier version of the
 app reached 8 GB in this test, so the limit is not optional.
 """
-import argparse, collections, json, os, subprocess, sys, tempfile, threading, time
+import argparse, collections, json, os, shutil, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "benchmarks", "bin")
-APP = os.path.join(ROOT, "frontend", "src-tauri", "target", "release", "app")
+APP = os.path.join(ROOT, "frontend", "src-tauri", "target", "release", "ffigui")
 
 
 def descendants(root):
@@ -47,7 +49,7 @@ def pss_mb(root):
     for pid in descendants(root):
         try:
             comm = open(f"/proc/{pid}/comm").read().strip()
-            if comm == "ffig_core":
+            if comm == "ffig":
                 continue
             for line in open(f"/proc/{pid}/smaps_rollup"):
                 if line.startswith("Pss:"):
@@ -72,7 +74,9 @@ def kill_tree(proc):
 
 
 def measure(label, autorun, limit_mb, timeout):
-    env = dict(os.environ)
+    # Its own profile, so the run neither uses nor overwrites saved settings.
+    profile = tempfile.TemporaryDirectory()
+    env = dict(os.environ, **{f"XDG_{d}_HOME": profile.name for d in ("DATA", "CACHE", "CONFIG")})
     if autorun:
         env["FFIG_AUTORUN"] = json.dumps(autorun)
     t0 = time.time()
@@ -105,6 +109,7 @@ def measure(label, autorun, limit_mb, timeout):
         final = sum(pss_mb(app.pid).values())
     finally:
         kill_tree(app)
+        shutil.rmtree(profile.name, ignore_errors=True)
     shown = f"{done['at']:.1f}" if "at" in done else "-"
     print(f"| {label} | {peak:,.0f} | {final:,.0f} | {shown} | {note} |", flush=True)
 

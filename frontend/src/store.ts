@@ -1,20 +1,36 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Yazdan Samari
 // Scan state lives here, outside React. The engine can report tens of
 // thousands of hits a second; putting each one through setState would rebuild
 // the whole tree every time. Instead hits mutate this store and subscribers
 // are told at most a few times a second.
 
+// Most nodes are files, so what only a directory needs sits in its own object,
+// and paths are put together on demand (nodePath) instead of being stored.
 export interface TNode {
   name: string;
-  path: string; // "/admin/login", "" for the root
   parent: TNode | null;
   depth: number;
   status: number; // 0 = only seen as a parent directory, never answered itself
   size: number;
-  hit: boolean;
-  open: boolean;
+  dir: Dir | null; // set once the node has a child
+}
+
+interface Dir {
   children: TNode[];
-  index: Map<string, TNode> | null; // children by name, created on first child
+  index: Map<string, TNode> | null; // children by name, only for long lists
+  open: boolean;
   sorted: boolean;
+}
+
+const NO_CHILDREN: readonly TNode[] = [];
+export const childrenOf = (n: TNode): readonly TNode[] => n.dir?.children ?? NO_CHILDREN;
+
+// "/admin/login", "" for the root.
+export function nodePath(n: TNode): string {
+  let path = '';
+  for (let p = n; p.parent; p = p.parent) path = `/${p.name}${path}`;
+  return path;
 }
 
 export type RunState = 'idle' | 'running' | 'done' | 'stopped' | 'failed';
@@ -25,6 +41,7 @@ export interface Stats {
   total: number;
   hits: number;
   dropped: number;
+  crashes: number;
   startedAt: number;
   finishedAt: number;
   rps: number;
@@ -47,11 +64,11 @@ export function formatSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-// One line of the engine's live output (ffig_core -l).
+// One line of the engine's live output (ffig -l).
 type EngineEvent =
   | { t: 'hit'; path: string; status: number; size: number }
   | { t: 'prog' | 'done'; done: number; total: number; hits: number; dropped: number }
-  | { t: 'log'; msg: string };
+  | { t: 'log' | 'crash'; msg: string };
 
 export interface Filter {
   text: string;
@@ -61,25 +78,22 @@ export interface Filter {
 const MAX_LOG_LINES = 500;
 
 function makeNode(name: string, parent: TNode | null): TNode {
-  return {
-    name,
-    path: parent ? `${parent.path}/${name}` : '',
-    parent,
-    depth: parent ? parent.depth + 1 : 0,
-    status: 0,
-    size: 0,
-    hit: false,
-    open: true,
-    children: [],
-    index: null,
-    sorted: true,
-  };
+  return { name, parent, depth: parent ? parent.depth + 1 : 0, status: 0, size: 0, dir: null };
+}
+
+// Below this many children a scan of the list beats keeping a Map.
+const INDEX_FROM = 16;
+
+function findChild(dir: Dir, name: string): TNode | undefined {
+  if (dir.children.length < INDEX_FROM) return dir.children.find((c) => c.name === name);
+  dir.index ??= new Map(dir.children.map((c) => [c.name, c]));
+  return dir.index.get(name);
 }
 
 // Directories first, then by name.
 function compareNodes(a: TNode, b: TNode): number {
-  const ad = a.children.length > 0 ? 0 : 1;
-  const bd = b.children.length > 0 ? 0 : 1;
+  const ad = a.dir ? 0 : 1;
+  const bd = b.dir ? 0 : 1;
   if (ad !== bd) return ad - bd;
   return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 }
@@ -90,11 +104,15 @@ export class ScanStore {
   classCounts: Record<StatusClass, number> = { '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0 };
   logs: string[] = [];
   stats: Stats = {
-    state: 'idle', done: 0, total: 0, hits: 0, dropped: 0, startedAt: 0, finishedAt: 0, rps: 0,
+    state: 'idle', done: 0, total: 0, hits: 0, dropped: 0, crashes: 0, startedAt: 0, finishedAt: 0, rps: 0,
   };
 
-  // Bumped when the tree changes shape or content; views compare against it.
+  // Bumped by a notification if the tree or the log changed since the last
+  // one, so a view can subscribe to just the part it draws.
   treeVersion = 0;
+  logVersion = 0;
+  private treeDirty = false;
+  private logDirty = false;
   // Bumped on every notification, as the snapshot for useSyncExternalStore.
   version = 0;
 
@@ -122,6 +140,9 @@ export class ScanStore {
 
   private emit() {
     this.version++;
+    if (this.treeDirty) this.treeVersion++;
+    if (this.logDirty) this.logVersion++;
+    this.treeDirty = this.logDirty = false;
     this.listeners.forEach((fn) => fn());
   }
 
@@ -131,9 +152,9 @@ export class ScanStore {
     this.classCounts = { '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0 };
     this.logs = [];
     this.stats = {
-      state: 'idle', done: 0, total: 0, hits: 0, dropped: 0, startedAt: 0, finishedAt: 0, rps: 0,
+      state: 'idle', done: 0, total: 0, hits: 0, dropped: 0, crashes: 0, startedAt: 0, finishedAt: 0, rps: 0,
     };
-    this.treeVersion++;
+    this.treeDirty = this.logDirty = true;
     this.emit();
   }
 
@@ -149,14 +170,32 @@ export class ScanStore {
     if (this.stats.state !== 'running') return;
     this.stats.state = state;
     this.stats.finishedAt = performance.now();
+    this.averageRate();
+    this.dropIndexes();
+    this.emit();
+  }
+
+  private averageRate() {
     const secs = (this.stats.finishedAt - this.stats.startedAt) / 1000;
     this.stats.rps = secs > 0 ? this.stats.done / secs : 0;
-    this.emit();
+  }
+
+  // Only inserting needs the name maps. findChild makes a new one if a late
+  // chunk of output still arrives.
+  private dropIndexes() {
+    const stack: TNode[] = [this.root];
+    while (stack.length) {
+      const { dir } = stack.pop()!;
+      if (!dir) continue;
+      dir.index = null;
+      for (const c of dir.children) if (c.dir) stack.push(c);
+    }
   }
 
   log(line: string) {
     this.logs.push(line);
     if (this.logs.length > MAX_LOG_LINES) this.logs.splice(0, this.logs.length - MAX_LOG_LINES);
+    this.logDirty = true;
     this.schedule();
   }
 
@@ -202,8 +241,14 @@ export class ScanStore {
         this.stats.total = ev.total;
         this.stats.hits = ev.hits;
         this.stats.dropped = ev.dropped;
+        // The last chunk can arrive after the process was seen to exit.
+        if (this.stats.state !== 'running') this.averageRate();
         break;
       }
+      case 'crash':
+        this.stats.crashes++;
+        this.log(ev.msg);
+        break;
       case 'log':
         this.log(ev.msg);
         break;
@@ -219,58 +264,59 @@ export class ScanStore {
       if (end === -1) end = len;
       if (end > start) {
         const name = path.slice(start, end);
-        let child = node.index?.get(name);
+        if (!node.dir) {
+          node.dir = { children: [], index: null, open: true, sorted: true };
+          // A file that just became a directory changes its sort position.
+          if (node.parent) node.parent.dir!.sorted = false;
+        }
+        let child = findChild(node.dir, name);
         if (!child) {
           child = makeNode(name, node);
-          if (!node.index) node.index = new Map();
-          node.index.set(name, child);
-          node.children.push(child);
-          node.sorted = false;
-          // A file that just became a directory changes its sort position.
-          if (node.children.length === 1 && node.parent) node.parent.sorted = false;
+          node.dir.children.push(child);
+          node.dir.index?.set(name, child);
+          node.dir.sorted = false;
           this.nodeCount++;
         }
         node = child;
       }
       start = end + 1;
     }
-    if (node.hit) {
-      const old = statusClass(node.status);
-      if (old) this.classCounts[old]--;
-    }
-    node.hit = true;
+    const old = statusClass(node.status);
+    if (old) this.classCounts[old]--;
     node.status = status;
     node.size = size;
     const cls = statusClass(status);
     if (cls) this.classCounts[cls]++;
-    this.treeVersion++;
+    this.treeDirty = true;
   }
 
   setOpen(node: TNode, open: boolean) {
-    if (node.open === open) return;
-    node.open = open;
-    this.treeVersion++;
+    if (!node.dir || node.dir.open === open) return;
+    node.dir.open = open;
+    this.treeDirty = true;
     this.emit();
   }
 
   setAllOpen(open: boolean) {
-    const stack: TNode[] = [...this.root.children];
+    const stack: TNode[] = [];
+    for (const c of childrenOf(this.root)) stack.push(c);
     while (stack.length) {
-      const n = stack.pop()!;
-      if (n.children.length) {
-        n.open = open;
-        for (const c of n.children) stack.push(c);
-      }
+      const { dir } = stack.pop()!;
+      if (!dir) continue;
+      dir.open = open;
+      for (const c of dir.children) if (c.dir) stack.push(c);
     }
-    this.treeVersion++;
+    this.treeDirty = true;
     this.emit();
   }
 
-  private sortChildren(node: TNode) {
-    if (!node.sorted) {
-      node.children.sort(compareNodes);
-      node.sorted = true;
+  private sortedChildren({ dir }: TNode): readonly TNode[] {
+    if (!dir) return NO_CHILDREN;
+    if (!dir.sorted) {
+      dir.children.sort(compareNodes);
+      dir.sorted = true;
     }
+    return dir.children;
   }
 
   // The rows the tree view should show, top to bottom. Only open branches are
@@ -287,11 +333,12 @@ export class ScanStore {
       // Post-order without recursion: a node is kept if it matches or any
       // descendant does.
       const order: TNode[] = [];
-      const stack: TNode[] = [...this.root.children];
+      const stack: TNode[] = [];
+      for (const c of childrenOf(this.root)) stack.push(c);
       while (stack.length) {
         const n = stack.pop()!;
         order.push(n);
-        for (const c of n.children) stack.push(c);
+        for (const c of childrenOf(n)) stack.push(c);
       }
       for (let i = order.length - 1; i >= 0; i--) {
         const n = order[i];
@@ -299,10 +346,10 @@ export class ScanStore {
           if (n.parent) keep.add(n.parent);
           continue;
         }
-        if (!n.hit) continue;
+        if (!n.status) continue;
         const cls = statusClass(n.status);
         if (cls && filter.hidden.has(cls)) continue;
-        if (text && !n.path.toLowerCase().includes(text)) continue;
+        if (text && !nodePath(n).toLowerCase().includes(text)) continue;
         keep.add(n);
         if (n.parent) keep.add(n.parent);
       }
@@ -311,9 +358,9 @@ export class ScanStore {
     const rows: TNode[] = [];
     const stack: TNode[] = [];
     const pushChildren = (n: TNode) => {
-      this.sortChildren(n);
-      for (let i = n.children.length - 1; i >= 0; i--) {
-        const c = n.children[i];
+      const children = this.sortedChildren(n);
+      for (let i = children.length - 1; i >= 0; i--) {
+        const c = children[i];
         if (!keep || keep.has(c)) stack.push(c);
       }
     };
@@ -322,7 +369,7 @@ export class ScanStore {
       const n = stack.pop()!;
       rows.push(n);
       // A text search shows its matches even inside collapsed folders.
-      if (n.children.length && (n.open || (keep !== null && text.length > 0))) pushChildren(n);
+      if (n.dir && (n.dir.open || text.length > 0)) pushChildren(n);
     }
     return rows;
   }
@@ -332,14 +379,14 @@ export class ScanStore {
     const out: TNode[] = [];
     const stack: TNode[] = [];
     const pushChildren = (n: TNode) => {
-      this.sortChildren(n);
-      for (let i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+      const children = this.sortedChildren(n);
+      for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
     };
     pushChildren(this.root);
     while (stack.length) {
       const n = stack.pop()!;
       out.push(n);
-      if (n.children.length) pushChildren(n);
+      if (n.dir) pushChildren(n);
     }
     return out;
   }
