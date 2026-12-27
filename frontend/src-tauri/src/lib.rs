@@ -1,15 +1,36 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Yazdan Samari
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::ipc::Channel;
+use tauri::{Manager, RunEvent, State};
 
 /// The running engine process, if any, so a second command can stop it.
 #[derive(Default)]
 struct Running(Arc<Mutex<Option<Child>>>);
 
+#[cfg(unix)]
+extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
 impl Running {
+    /// Asks the engine to end the scan. It then writes out what it still holds
+    /// and exits, and run_fuzzer reaps it. A second request ends it at once.
+    fn stop(&self) {
+        #[cfg(unix)]
+        if let Some(child) = self.0.lock().unwrap().as_ref() {
+            const SIGTERM: i32 = 15;
+            // SAFETY: the child has not been reaped yet, so the pid is still its own.
+            unsafe { kill(child.id() as i32, SIGTERM) };
+        }
+        #[cfg(not(unix))]
+        self.kill();
+    }
+
     fn kill(&self) {
         if let Some(mut child) = self.0.lock().unwrap().take() {
             let _ = child.kill();
@@ -51,57 +72,66 @@ fn core_path() -> PathBuf {
 
 #[tauri::command]
 async fn run_fuzzer(
-    app: AppHandle,
     running: State<'_, Running>,
     args: Vec<String>,
+    password: String,
+    output: Channel<String>,
 ) -> Result<i32, String> {
     let slot = running.0.clone();
-    if slot.lock().unwrap().is_some() {
-        return Err("A scan is already running.".into());
-    }
-
-    let path = core_path();
-    let mut child = Command::new(&path)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Could not start {}: {}", path.display(), e))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    *slot.lock().unwrap() = Some(child);
+    let (stdout, stderr) = {
+        let mut current = slot.lock().unwrap();
+        if current.is_some() {
+            return Err("A scan is already running.".into());
+        }
+        let path = core_path();
+        let mut child = Command::new(&path)
+            .args(args)
+            .env("FFIG_PASSWORD", password)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not start {}: {}", path.display(), e))?;
+        let pipes = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        *current = Some(child);
+        pipes
+    };
 
     // stderr has to be drained too, or the engine blocks once the pipe fills.
-    let err_app = app.clone();
+    // Neither stream is sure to be UTF-8: results repeat bytes from wordlists
+    // and from the target.
+    let err_output = output.clone();
     let err_thread = std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let _ = err_app.emit("fuzzer-batch", line);
+        for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+            let _ = err_output.send(String::from_utf8_lossy(&line).into_owned());
         }
     });
 
     tauri::async_runtime::spawn_blocking(move || {
         let mut reader = BufReader::with_capacity(64 * 1024, stdout);
-        let mut pending = String::new();
+        let mut pending = Vec::new();
+        let flush = |pending: &mut Vec<u8>| {
+            let _ = output.send(String::from_utf8_lossy(pending).into_owned());
+            pending.clear();
+        };
         let mut last_flush = Instant::now();
         loop {
-            match reader.read_line(&mut pending) {
+            match reader.read_until(b'\n', &mut pending) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
             if pending.len() >= FLUSH_BYTES || last_flush.elapsed() >= FLUSH_EVERY {
-                let _ = app.emit("fuzzer-batch", std::mem::take(&mut pending));
+                flush(&mut pending);
                 last_flush = Instant::now();
             }
         }
         if !pending.is_empty() {
-            let _ = app.emit("fuzzer-batch", pending);
+            flush(&mut pending);
         }
         let _ = err_thread.join();
 
         // Taken out of the slot before waiting, so the lock is not held while
-        // the process exits. If stop_fuzzer got there first, it reaped it.
+        // the process exits. It is gone already if the app is closing.
         let child = slot.lock().unwrap().take();
         match child {
             Some(mut c) => c
@@ -117,7 +147,7 @@ async fn run_fuzzer(
 
 #[tauri::command]
 fn stop_fuzzer(running: State<'_, Running>) {
-    running.kill();
+    running.stop();
 }
 
 /// Test hook: when FFIG_AUTORUN holds a JSON config, the UI starts that scan
@@ -133,8 +163,30 @@ fn autorun_report(msg: String) {
     eprintln!("AUTORUN {}", msg);
 }
 
+/// Two settings that each save about 45 MB, measured with an empty window.
+/// They have to be made before the webview starts its processes, which inherit
+/// them.
+#[cfg(target_os = "linux")]
+fn save_memory() {
+    extern "C" {
+        fn prctl(option: i32, ...) -> i32;
+    }
+    const PR_SET_THP_DISABLE: i32 = 41;
+    // Transparent huge pages round every small heap up to 2 MB.
+    // SAFETY: takes plain integers and only changes this process's paging.
+    unsafe { prctl(PR_SET_THP_DISABLE, 1usize, 0usize, 0usize, 0usize) };
+
+    // The window is text and boxes, which do not need GPU buffers.
+    const RENDERER: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+    if std::env::var_os(RENDERER).is_none() {
+        std::env::set_var(RENDERER, "1");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "linux")]
+    save_memory();
     tauri::Builder::default()
         .manage(Running::default())
         .plugin(tauri_plugin_fs::init())

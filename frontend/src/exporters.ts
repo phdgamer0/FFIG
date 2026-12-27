@@ -1,4 +1,6 @@
-import { store, type TNode } from './store';
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Yazdan Samari
+import { store, childrenOf, nodePath, type TNode } from './store';
 
 export const EXPORT_FORMATS = ['JSON', 'CSV', 'TEXT', 'XML', 'HTML', 'ZIP', 'PNG', 'JPEG', 'PDF'] as const;
 export type ExportFormat = (typeof EXPORT_FORMATS)[number];
@@ -32,7 +34,7 @@ interface JsonNode {
 function toJson(): JsonNode {
   const convert = (n: TNode): JsonNode => ({
     name: n.parent ? n.name : 'root',
-    is_hit: n.hit,
+    is_hit: n.status !== 0,
     status: n.status,
     size: n.size,
     children: [],
@@ -41,10 +43,10 @@ function toJson(): JsonNode {
   const stack: [TNode, JsonNode][] = [[store.root, rootOut]];
   while (stack.length) {
     const [src, dst] = stack.pop()!;
-    for (const c of src.children) {
+    for (const c of childrenOf(src)) {
       const out = convert(c);
       dst.children.push(out);
-      if (c.children.length) stack.push([c, out]);
+      if (c.dir) stack.push([c, out]);
     }
   }
   return rootOut;
@@ -52,7 +54,7 @@ function toJson(): JsonNode {
 
 function toCsv(nodes: TNode[]): string {
   const lines = ['Path,Status,Size'];
-  for (const n of nodes) if (n.hit) lines.push(`${csvField(n.path)},${n.status},${n.size}`);
+  for (const n of nodes) if (n.status) lines.push(`${csvField(nodePath(n))},${n.status},${n.size}`);
   return lines.join('\n');
 }
 
@@ -62,12 +64,12 @@ export function toTextLines(nodes: TNode[]): string[] {
   for (const n of nodes) {
     let prefix = '';
     for (let p = n.parent; p && p.parent; p = p.parent) {
-      const siblings = p.parent.children;
+      const siblings = childrenOf(p.parent);
       prefix = (siblings[siblings.length - 1] === p ? '    ' : '│   ') + prefix;
     }
-    const siblings = n.parent!.children;
+    const siblings = childrenOf(n.parent!);
     const branch = siblings[siblings.length - 1] === n ? '└── ' : '├── ';
-    const label = n.hit ? `[${n.status}] ${n.name}  (${n.size} bytes)` : `${n.name}/`;
+    const label = n.status ? `[${n.status}] ${n.name}  (${n.size} bytes)` : `${n.name}/`;
     lines.push(prefix + branch + label);
   }
   return lines;
@@ -76,7 +78,7 @@ export function toTextLines(nodes: TNode[]): string[] {
 function toXml(nodes: TNode[]): string {
   const lines = ['<?xml version="1.0" encoding="UTF-8"?>', '<tree>'];
   for (const n of nodes) {
-    if (n.hit) lines.push(`  <node path="${xmlEscape(n.path)}" status="${n.status}" size="${n.size}" />`);
+    if (n.status) lines.push(`  <node path="${xmlEscape(nodePath(n))}" status="${n.status}" size="${n.size}" />`);
   }
   lines.push('</tree>');
   return lines.join('\n');
@@ -84,8 +86,8 @@ function toXml(nodes: TNode[]): string {
 
 function toHtml(nodes: TNode[]): string {
   const rows = nodes
-    .filter((n) => n.hit)
-    .map((n) => `<tr><td>${n.status}</td><td>${xmlEscape(n.path)}</td><td>${n.size}</td></tr>`);
+    .filter((n) => n.status)
+    .map((n) => `<tr><td>${n.status}</td><td>${xmlEscape(nodePath(n))}</td><td>${n.size}</td></tr>`);
   return [
     '<!DOCTYPE html><html><head><meta charset="utf-8"><title>FFIG results</title>',
     '<style>body{font-family:sans-serif}table{border-collapse:collapse}td,th{padding:2px 12px;text-align:left;font-family:monospace}</style>',
@@ -134,7 +136,7 @@ async function toPdf(nodes: TNode[]): Promise<Uint8Array> {
   // plain indented list.
   let lines = nodes.map((n) => {
     const indent = '  '.repeat(n.depth - 1);
-    return n.hit ? `${indent}[${n.status}] ${n.name}  (${n.size} bytes)` : `${indent}${n.name}/`;
+    return n.status ? `${indent}[${n.status}] ${n.name}  (${n.size} bytes)` : `${indent}${n.name}/`;
   });
   if (lines.length > PDF_MAX_LINES) {
     const more = lines.length - PDF_MAX_LINES;

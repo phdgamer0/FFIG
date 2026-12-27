@@ -27,6 +27,26 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "license": "AGPL-3.0-or-later",
+    "copyright": "Copyright (C) 2026 Yazdan Samari",
+    "category": "DeveloperTool",
+    "shortDescription": "Fast web content fuzzer",
+    "longDescription": "Finds files, directories, parameters and virtual hosts on web servers with wordlists. Contains the ffig command-line engine and the ffigui desktop app.",
+    "linux": {
+      "deb": {
+        "depends": ["libssl3t64 | libssl3", "libnghttp2-14"],
+        "files": {
+          "/usr/bin/ffig": "../../build/ffig",
+          "/usr/share/doc/ffigui/copyright": "../../LICENSE"
+        }
+      },
+      "rpm": {
+        "files": {
+          "/usr/bin/ffig": "../../build/ffig",
+          "/usr/share/licenses/ffigui/LICENSE": "../../LICENSE"
+        }
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

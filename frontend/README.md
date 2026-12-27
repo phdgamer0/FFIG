@@ -13,6 +13,8 @@ npm run tauri dev                    # development, with hot reload
 npm run tauri build -- --no-bundle   # release binary in src-tauri/target/release/ffigui
 ```
 
+`make package` in the repository root builds packages that contain the engine as well.
+
 The app looks for `ffig` in this order: the `FFIG_CORE` environment variable, the directory of its own executable, a `build/` directory in any parent of that directory (which is where `make` puts it in a checkout), and finally `PATH`.
 
 You need the usual Tauri prerequisites: Rust, Node, and on Linux `webkit2gtk-4.1`.
@@ -27,6 +29,7 @@ You need the usual Tauri prerequisites: Rust, Node, and on Linux `webkit2gtk-4.1
 | `src/App.tsx` | The form, menus, status bar and details pane |
 | `src/exporters.ts` | JSON, CSV, text, XML, HTML, ZIP, PNG, JPEG and PDF export |
 | `src/theme.tsx` | Colour themes |
+| `tests/store.test.ts` | Tests for the result tree, run with `npm test` (needs Node 24) |
 
 The engine is run with `-l`, which makes it print one JSON object per line:
 
@@ -34,10 +37,11 @@ The engine is run with `-l`, which makes it print one JSON object per line:
 {"t":"hit","path":"/admin","status":301,"size":162}
 {"t":"prog","done":1200,"total":20000,"hits":3,"dropped":0}
 {"t":"log","msg":"..."}
+{"t":"crash","msg":"The target went down: /x (crashes/crash-001.py)"}
 {"t":"done","done":20000,"total":20000,"hits":3,"dropped":0}
 ```
 
-Progress lines arrive ten times a second. `dropped` counts requests that were given up on after four failed attempts.
+Stop sends the engine a SIGTERM, which makes it write out what it still holds and exit. Pressing Stop again kills it. Progress lines arrive ten times a second. `dropped` counts requests that were given up on after four failed attempts.
 
 ## Why the tree is built the way it is
 

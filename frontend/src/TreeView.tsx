@@ -1,5 +1,7 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { store, statusClass, formatSize, type Filter, type TNode } from './store';
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Yazdan Samari
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { store, childrenOf, nodePath, statusClass, formatSize, type Filter, type TNode } from './store';
 
 // Every row is the same height, which is what lets the view work out which
 // rows are on screen from the scroll offset alone and draw only those.
@@ -17,21 +19,21 @@ const Row = memo(function Row({
   // Not read, but a changed value re-renders the row after its node mutates.
   version: number;
 }) {
-  const isDir = node.children.length > 0;
+  const isDir = node.dir !== null;
   const cls = statusClass(node.status);
   const guides = [];
   for (let i = 1; i < node.depth; i++) guides.push(<span key={i} className="tree-guide" />);
 
   return (
     <div
-      className={`tree-row${selected ? ' selected' : ''}${node.hit ? '' : ' ghost'}`}
+      className={`tree-row${selected ? ' selected' : ''}${node.status ? '' : ' ghost'}`}
       style={{ transform: `translateY(${top}px)` }}
       onClick={() => onSelect(node)}
       onDoubleClick={() => isDir && onToggle(node)}
     >
       {guides}
       <span
-        className={`tree-chevron${isDir ? ' dir' : ''}${isDir && node.open ? ' open' : ''}`}
+        className={`tree-chevron${isDir ? ' dir' : ''}${node.dir?.open ? ' open' : ''}`}
         onClick={(e) => {
           if (!isDir) return;
           e.stopPropagation();
@@ -40,13 +42,13 @@ const Row = memo(function Row({
       >
         {isDir ? '›' : ''}
       </span>
-      <span className={`tree-status s-${cls ?? 'none'}`}>{node.hit ? node.status : ''}</span>
+      <span className={`tree-status s-${cls ?? 'none'}`}>{node.status || ''}</span>
       <span className="tree-name">
         {node.name}
         {isDir && <span className="tree-slash">/</span>}
       </span>
-      {isDir && <span className="tree-count">{node.children.length}</span>}
-      <span className="tree-size">{node.hit ? formatSize(node.size) : ''}</span>
+      {isDir && <span className="tree-count">{childrenOf(node).length}</span>}
+      <span className="tree-size">{node.status ? formatSize(node.size) : ''}</span>
     </div>
   );
 });
@@ -61,9 +63,7 @@ export function TreeView({
   const scroller = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [height, setHeight] = useState(600);
-  const [version, setVersion] = useState(store.treeVersion);
-
-  useEffect(() => store.subscribe(() => setVersion(store.treeVersion)), []);
+  const version = useSyncExternalStore(store.subscribe, () => store.treeVersion);
 
   useLayoutEffect(() => {
     const el = scroller.current;
@@ -77,7 +77,7 @@ export function TreeView({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const rows = useMemo(() => store.visibleRows(filter), [version, filter]);
 
-  const onToggle = useCallback((n: TNode) => store.setOpen(n, !n.open), []);
+  const onToggle = useCallback((n: TNode) => store.setOpen(n, !n.dir?.open), []);
 
   const scrollToIndex = (i: number) => {
     const el = scroller.current;
@@ -102,14 +102,14 @@ export function TreeView({
       case 'Home': next = 0; break;
       case 'End': next = rows.length - 1; break;
       case 'ArrowRight':
-        if (selected && selected.children.length) {
-          if (!selected.open) store.setOpen(selected, true);
+        if (selected?.dir) {
+          if (!selected.dir.open) store.setOpen(selected, true);
           else next = Math.min(rows.length - 1, i + 1);
         }
         break;
       case 'ArrowLeft':
         if (selected) {
-          if (selected.children.length && selected.open) store.setOpen(selected, false);
+          if (selected.dir?.open) store.setOpen(selected, false);
           else if (selected.parent && selected.parent.parent) next = rows.indexOf(selected.parent);
         }
         break;
@@ -130,7 +130,7 @@ export function TreeView({
     const n = rows[i];
     slice.push(
       <Row
-        key={n.path}
+        key={nodePath(n)}
         node={n}
         top={i * ROW_HEIGHT}
         selected={n === selected}
