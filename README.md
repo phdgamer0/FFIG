@@ -247,7 +247,7 @@ A few things worth knowing. Ctrl-C ends a scan early and still prints what was f
 
 ### Logging in
 
-`-L` reads the first form with a password field off the page, keeps its hidden fields (CSRF tokens and the like), fills in the user and password and submits it. The cookies that come back go out with every request of the scan. FFIG also notes a page that looks different without the session. When an answer during the scan is a 401, a 403 or a redirect to the login page, it checks that page, and if the session is gone it logs in again and repeats the request.
+`-L` reads the first form with a password field off the page, keeps its hidden fields (CSRF tokens and the like), fills in the user and password and submits it. The cookies that come back go out with every request of the scan. FFIG also notes a page that looks different without the session. When an answer during the scan is a 401, a 403 or a redirect to the login page, it checks that page, and if the session is gone it logs in again. Requests that got no real answer because of that are sent again at the end.
 
 Anything else, such as an API that hands out tokens or a few pages to click through first, goes into a file for `-q`:
 
@@ -261,7 +261,7 @@ GET /api/me
 Authorization: Bearer {{access_token}}
 ```
 
-`{{name}}` is the last value FFIG saw under that name: a cookie, a form field, a `<meta>` tag or a JSON string. It works in `-H` and `-d` as well, so the scan itself can send `-H "Authorization: Bearer {{access_token}}"`. If the last step is a GET, it is also the page used to check the session. Forms that need JavaScript are out of reach, and logging in always uses HTTP/1.1.
+`{{name}}` is the last value FFIG saw under that name: a cookie, a form field, a `<meta>` tag or a JSON string. It works in `-H` and `-d` as well, so the scan itself can send `-H "Authorization: Bearer {{access_token}}"`. In a JSON or form body, going by its `Content-Type`, values are escaped as needed. If the last step is a GET, it is also the page used to check the session. Forms that need JavaScript are out of reach, and logging in always uses HTTP/1.1.
 
 ### Crashes
 

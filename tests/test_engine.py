@@ -207,6 +207,26 @@ class Handler(socketserver.StreamRequestHandler):
             return self.reply(200, b"deep page")
         return self.reply(404, b"not found")
 
+    # A hundred directories with two thousand files each.
+    def do_listings(self, word, h, hosts, body):
+        names = [f"f{i}" for i in range(2000)] if word else [f"d{i}/" for i in range(100)]
+        return self.reply(200, "Index of /{}".format("".join(f'<a href="{n}">' for n in names)).encode())
+
+    # Lengths that are not a plain number.
+    def do_length(self, word, h, hosts, body):
+        self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: %s\r\n\r\nabc" % urllib.parse.unquote_to_bytes(word))
+        return True
+
+    def do_manyheaders(self, word, h, hosts, body):
+        return self.reply(200, b"ok", extra=b"".join(b"X-%d: y\r\n" % i for i in range(200)))
+
+    # Values that are awkward to put into another request.
+    def do_tokens(self, word, h, hosts, body):
+        if word == "json":
+            return self.reply(200, b'{"tok": "a\\"b+c&\\u00e9\\ud83d\\ude00\\n"}')
+        if word == "meta":
+            return self.reply(200, b"<meta name=tok content='abc\r\nX-Injected: yes\r\n\r\nGET /smuggled HTTP/1.1'>")
+        return self.reply(200, b"ok")
 
     # A site behind a login: a form with a CSRF token, a session cookie that is
     # only good for a number of requests, and a page that logs out.
@@ -234,6 +254,8 @@ class Handler(socketserver.StreamRequestHandler):
         sessions[cookies["sid"]] = 0 if word == "logout" else left - 1
         if word == "token":
             return self.reply(200, b'{"data": {"access_token": "abc\\/1", "n": 5}}')
+        if word.startswith("no"):
+            return self.reply(403, b"not for you")
         if word == "api":
             good = h.get("authorization") == "Bearer abc/1"
             return self.reply(200 if good else 403, b"api")
@@ -361,6 +383,16 @@ class AutoFilter(EngineTest):
 
 
 class Requests(EngineTest):
+    def test_odd_lengths_do_not_stall(self):
+        words = ["-5", "3, 3", "99999999999999999999999", "3x", "3"]
+        started = time.monotonic()
+        res = self.scan(f"{self.base}/length/FUZZ", words, "-A", "-t", "1")
+        self.assertEqual(len(res.hits), 5)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_many_headers(self):
+        self.assertEqual(list(self.scan(f"{self.base}/manyheaders/FUZZ", ["a"], "-A").hits), ["/manyheaders/a"])
+
     def test_virtual_hosts(self):
         res = self.scan(f"{self.base}/vhost", WORDS, "-H", "Host: FUZZ.test")
         self.assertEqual(list(res.hits), ["/vhost [admin]"])
@@ -550,6 +582,10 @@ class Recursion(EngineTest):
         res = self.scan(f"{self.base}/listing/FUZZ", self.WORDS)
         self.assertEqual(set(res.hits), {"/listing/notes.txt", "/listing/sub"})
 
+    def test_links_from_listings_are_limited(self):
+        res = self.scan(f"{self.base}/listings/FUZZ", ["x"], "-R")
+        self.assertEqual(len(res.hits), 100_000)
+
     def test_listing_directories_are_scanned(self):
         res = self.scan(f"{self.base}/listing/FUZZ", ["deep"], "-R")
         self.assertEqual(set(res.hits), {"/listing/notes.txt", "/listing/sub", "/listing/sub/deep"})
@@ -585,6 +621,43 @@ class Login(EngineTest):
                 self.assertEqual(len(res.hits), len(set(words)))
                 self.assertEqual({s for s, _ in res.hits.values()}, {200, 404})
                 self.assertGreater(len(self.http.sessions), 5)
+
+    def test_pages_that_are_forbidden_anyway(self):
+        words = [f"no{i}" for i in range(3000)] + ["secret"]
+        for depth in ("1", "8"):
+            with self.subTest(depth=depth):
+                self.http.log.clear()
+                res = self.scan(f"{self.base}/app/FUZZ", words, *self.form, "-A", "-p", depth, "-c", "200,403")
+                self.assertEqual(len(res.hits), len(words))
+                checks = sum(path == "/app/login" for _, path, _, _ in self.http.log)
+                self.assertLess(checks, 200)
+
+    def test_session_that_ends_between_forbidden_pages(self):
+        words = [f"no{i}" for i in range(400)] + [f"w{i}" for i in range(400)] + ["secret"]
+        self.http.session_length = 150
+        res = self.scan(f"{self.base}/app/FUZZ", words, *self.form, "-A", "-c", "100-599")
+        self.assertEqual({s for s, _ in res.hits.values()}, {200, 403, 404})
+        self.assertEqual(len(res.hits), len(words))
+
+    def test_values_are_encoded_for_the_body(self):
+        value = 'a"b+c&\u00e9\U0001f600\n'
+        steps = self.wordlist(["GET /tokens/json", "###",
+                               "POST /tokens/a", "Content-Type: application/json", "", '{"t": "{{tok}}"}', "###",
+                               "POST /tokens/b", "Content-Type: application/x-www-form-urlencoded", "",
+                               "t={{tok}}&u=1"])
+        self.scan(f"{self.base}/tokens/FUZZ", ["x"], "-q", steps, "-d", '{"s": "{{tok}}"}',
+                  "-H", "Content-Type: application/json")
+        sent = {path: body.decode() for _, path, _, body in self.http.log}
+        self.assertEqual(json.loads(sent["/tokens/a"]), {"t": value})
+        self.assertEqual(urllib.parse.parse_qs(sent["/tokens/b"]), {"t": [value], "u": ["1"]})
+        self.assertEqual(json.loads(sent["/tokens/x"]), {"s": value})
+
+    def test_value_cannot_add_headers_or_requests(self):
+        steps = self.wordlist(["GET /tokens/meta"])
+        self.scan(f"{self.base}/tokens/FUZZ", ["x", "y"], "-q", steps, "-H", "X-Tok: {{tok}}")
+        self.assertNotIn("/smuggled", [path for _, path, _, _ in self.http.log])
+        self.assertNotIn("x-injected", [n for _, _, headers, _ in self.http.log for n, _ in headers])
+        self.assertTrue(any(v.startswith("abcX-Injected") for _, _, headers, _ in self.http.log for _, v in headers))
 
     def test_wrong_password_ends_the_scan(self):
         res = self.scan(f"{self.base}/app/FUZZ", ["a"], *self.form[:2], "-U", "ann:no", code=1)
@@ -709,7 +782,8 @@ class Crashes(EngineTest):
                         "-K", self.reset, "-G", self.triage, "-H", "X-Useless: 1")
         self.assertEqual(self.requests("crash-001.py"), ["GET /boom HTTP/1.1"])
         path = os.path.join(self.triage, "crash-001.py")
-        self.assertNotIn("X-Useless", open(path).read())
+        with open(path) as f:
+            self.assertNotIn("X-Useless", f.read())
         self.assertIn("crash-001.py", self.crashes(res)[0])
         run = subprocess.run(["python3", path], capture_output=True, text=True, timeout=30)
         self.assertIn("NO, it is down", run.stdout, run.stderr)
@@ -763,6 +837,14 @@ class Crashes(EngineTest):
 
 
 class Report(EngineTest):
+    def test_failed_scan_leaves_the_last_report_alone(self):
+        path = os.path.join(self.dir.name, "old.html")
+        with open(path, "w") as f:
+            f.write("the last report")
+        self.scan(f"{self.base}/app/FUZZ", ["a"], "-L", f"{self.base}/soft/x", "-U", "a:b", "-o", path, code=1)
+        with open(path) as f:
+            self.assertEqual(f.read(), "the last report")
+
     def test_report(self):
         path = os.path.join(self.dir.name, "report.html")
         words = WORDS + ["<b>"]
@@ -813,6 +895,11 @@ class Timeouts(EngineTest):
 
 
 class Arguments(EngineTest):
+    def test_broken_address(self):
+        run = self.raw("-u", "http://[::1/FUZZ", "-w", self.wordlist(["a"]))
+        self.assertEqual(run.returncode, 1)
+        self.assertIn("Missing ]", run.stderr)
+
     def test_bad_values_are_refused(self):
         url = f"{self.base}/FUZZ"
         words = self.wordlist(["a"])
@@ -865,6 +952,39 @@ def free_port():
         return s.getsockname()[1]
 
 
+class Http2Resets(EngineTest):
+    def test_stream_without_an_answer_is_not_a_hit(self):
+        def frame(kind, flags, stream, payload=b""):
+            return len(payload).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + payload
+
+        def serve(conn):
+            with conn, conn.makefile("rb") as f:
+                f.read(24)
+                conn.sendall(frame(4, 0, 0))
+                while head := f.read(9):
+                    f.read(int.from_bytes(head[:3], "big"))
+                    if head[3] == 4 and not head[4]:
+                        conn.sendall(frame(4, 1, 0))
+                    elif head[3] == 1:  # RST_STREAM without an error
+                        conn.sendall(frame(3, 0, int.from_bytes(head[5:], "big"), bytes(4)))
+
+        listener = socket.create_server(("127.0.0.1", 0), backlog=64)
+        self.addCleanup(listener.close)
+
+        def accept():
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=serve, args=(conn,), daemon=True).start()
+        threading.Thread(target=accept, daemon=True).start()
+        res = self.raw("-u", f"http://127.0.0.1:{listener.getsockname()[1]}/FUZZ", "-w",
+                       self.wordlist([f"w{i}" for i in range(50)]), "-l", "-2", "-A", "-c", "0-999")
+        last = json.loads(res.stdout.splitlines()[-1])
+        self.assertEqual((last["hits"], last["dropped"]), (0, 50))
+
+
 @unittest.skipUnless(shutil.which("nginx") or os.environ.get("FFIG_REQUIRE_NGINX"),
                      "nginx is not installed")
 class Http2(EngineTest):
@@ -906,6 +1026,18 @@ class Http2(EngineTest):
             with self.subTest(base=base):
                 res = self.scan_h2(base, f"{base}/soft/FUZZ", WORDS)
                 self.assertEqual(res.hits, {"/soft/admin": (200, len(b"the admin page"))})
+
+    def test_session_that_ends_is_renewed(self):
+        words = [f"no{i}" for i in range(200)] + [f"w{i}" for i in range(200)] + ["logout", "secret"]
+        for base in self.bases:
+            with self.subTest(base=base):
+                self.http.sessions.clear()
+                self.http.session_length = 60
+                self.addCleanup(setattr, self.http, "session_length", 10**9)
+                res = self.scan_h2(base, f"{base}/app/FUZZ", words, "-A", "-c", "100-599",
+                                   "-L", f"{base}/app/login", "-U", "ann:p w&d")
+                self.assertEqual({s for s, _ in res.hits.values()}, {200, 403, 404})
+                self.assertEqual(len(res.hits), len(words))
 
     def test_probe_sends_headers_and_body(self):
         for base in self.bases:

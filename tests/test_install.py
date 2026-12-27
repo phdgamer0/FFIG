@@ -271,9 +271,11 @@ class App(InstallTest):
             self.assertIn("<code>/index.html</code>", f.read())
 
     def test_uninstalls_itself(self):
-        self.start()
+        first = self.start()
         settings = os.path.join(self.home, ".local/share", APP_ID)
         self.wait_for("the settings", lambda: os.path.exists(os.path.join(settings, "localstorage")))
+        os.killpg(first.pid, signal.SIGKILL)
+        first.wait()
         app = self.start(FFIG_AUTORUN='{"uninstall": true}')
         self.wait_for("the end", lambda: app.poll() is not None)
         self.assertEqual(files_in(self.prefix), [])

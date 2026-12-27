@@ -116,7 +116,6 @@ class Fuzzer::FuzzSessionImpl final : public Fuzzer::Pausable {
     std::string path; // rendered path; replaced when following a redirect
     int redirects = 0;
     int retries = 0;
-    int new_sessions = 0; // times it was sent again after a new login
     unsigned login = 0;   // login it was sent with
   };
 
@@ -248,7 +247,6 @@ private:
       slot.job = idx;
       slot.redirects = 0;
       slot.retries = 0;
-      slot.new_sessions = 0;
       parent_->render_path(idx, words_.data(), slot.path);
     }
   }
@@ -565,7 +563,7 @@ private:
     int minor_version, status;
     const char *msg;
     size_t msg_len;
-    struct phr_header headers[128];
+    struct phr_header headers[256];
     size_t num_headers;
     int header_len;
 
@@ -597,6 +595,7 @@ private:
 
     size_t content_length = 0;
     bool has_length = false;
+    bool bad_length = false;
     bool is_chunked = false;
     resp_close_ = (minor_version == 0);
     location_.clear();
@@ -604,13 +603,11 @@ private:
     for (size_t i = 0; i < num_headers; ++i) {
       const phr_header &h = headers[i];
       if (h.name_len == 14 && strncasecmp(h.name, "Content-Length", 14) == 0) {
-        size_t cl = 0;
-        for (size_t j = 0; j < h.value_len; ++j) {
-          if (h.value[j] >= '0' && h.value[j] <= '9')
-            cl = cl * 10 + (h.value[j] - '0');
-        }
-        content_length = cl;
+        const char *end = h.value + h.value_len;
+        const auto number = std::from_chars(h.value, end, content_length);
         has_length = true;
+        // Where the next response starts is anybody's guess then.
+        bad_length = number.ec != std::errc() || number.ptr != end;
       } else if (h.name_len == 17 &&
                  strncasecmp(h.name, "Transfer-Encoding", 17) == 0) {
         if (h.value_len >= 7 && strncasecmp(h.value, "chunked", 7) == 0)
@@ -627,6 +624,9 @@ private:
           location_.assign(h.value, h.value_len);
       }
     }
+
+    if (bad_length)
+      resp_close_ = true;
 
     resp_status_ = status;
     resp_size_ = header_len;
@@ -717,17 +717,9 @@ private:
       std::swap(slots_[head_], slots_[count_]);
       count_++;
     };
-    bool logged_out = slot.login > 0 && slot.new_sessions < 3 &&
-                      parent_->looks_logged_out(status, location_);
-    if (logged_out) {
-      pause_siblings();
-      logged_out = parent_->session_lost(target_, slot.login);
-    }
-    if (logged_out) {
-      slot.new_sessions++;
-      slot.redirects = 0;
-      parent_->render_path(slot.job, words_.data(), slot.path);
-      send_again();
+    if (slot.login > 0 && parent_->looks_logged_out(status, location_)) {
+      parent_->hold(target_, {slot.path, status, resp_size_, slot.job, slot.login},
+                    [this] { pause_siblings(); });
     } else if (parent_->config_.follow_redirects && is_redirect &&
                slot.redirects < 5 && !location_.empty()) {
       slot.redirects++;
@@ -817,7 +809,8 @@ Fuzzer::Fuzzer(const Config &conf, const std::string &host,
     std::filesystem::create_directories(config_.triage_dir);
   if (!config_.report_file.empty()) {
     // Better to fail now than after an hour of scanning.
-    if (!std::ofstream(config_.report_file))
+    // Appending leaves the last report alone until there is a new one.
+    if (!std::ofstream(config_.report_file, std::ios::app))
       throw std::runtime_error("Cannot write " + config_.report_file);
     status_counts_ = std::vector<std::atomic<size_t>>(1000);
   }
@@ -1227,6 +1220,7 @@ void Fuzzer::execute_fuzzing() {
         scanned_dirs_.insert(scanned_dirs_.end(), wave_prefixes_.begin(),
                              wave_prefixes_.end());
       run_wave();
+      repeat_lost();
       settle_wave();
       wave++;
     }
@@ -1273,7 +1267,7 @@ void Fuzzer::run_wave() {
     core_count = 4;
   // More connections than jobs would only connect and hang up again.
   const int connections = static_cast<int>(
-      std::min(static_cast<size_t>(config_.threads), total_jobs_));
+      std::min(static_cast<size_t>(config_.threads), jobs_in_wave()));
   // Every thread serves one copy of the target only, so waiting for one to
   // come back holds up nobody else.
   std::vector<Target *> targets;
@@ -1342,22 +1336,24 @@ static thread_local size_t local_end = 0;
 
 std::vector<size_t> Fuzzer::unclaim_jobs() {
   std::vector<size_t> jobs;
-  for (; local_idx < std::min(local_end, total_jobs_); ++local_idx)
-    jobs.push_back(local_idx);
+  for (; local_idx < std::min(local_end, jobs_in_wave()); ++local_idx)
+    jobs.push_back(repeat_.empty() ? local_idx : repeat_[local_idx]);
   return jobs;
 }
 
 bool Fuzzer::get_next_job(size_t &idx) {
   if (local_idx >= local_end) {
-    local_idx = job_index.fetch_add(64, std::memory_order_relaxed);
+    local_idx = (repeat_.empty() ? job_index : repeat_index_)
+                    .fetch_add(64, std::memory_order_relaxed);
     local_end = local_idx + 64;
   }
 
-  if (local_idx >= total_jobs_) {
+  if (local_idx >= jobs_in_wave()) {
     local_end = 0;
     return false;
   }
-  idx = local_idx++;
+  idx = repeat_.empty() ? local_idx : repeat_[local_idx];
+  ++local_idx;
   return true;
 }
 
@@ -1646,6 +1642,9 @@ void Fuzzer::run_auto_filter_sync(const std::string &base_dir,
 
 void Fuzzer::take_listing_links(const std::string &base_dir,
                                 const std::string &html) {
+  // A server that answers everything with a listing would never let a
+  // recursive scan end.
+  constexpr size_t kMaxListed = 100'000;
   size_t pos = 0;
   while ((pos = html.find("<a href=\"", pos)) != std::string::npos) {
     pos += 9;
@@ -1657,6 +1656,15 @@ void Fuzzer::take_listing_links(const std::string &base_dir,
         link.find('/') == 0 || link.find("http") == 0 || link == "../" ||
         link == "./")
       continue;
+
+    if (listed_ == kMaxListed) {
+      notice("Took " + std::to_string(kMaxListed) +
+             " links from directory listings, ignoring the rest");
+      ++listed_;
+    }
+    if (listed_ > kMaxListed)
+      return;
+    ++listed_;
 
     encode_path(link);
     std::string full_path = base_dir + link;

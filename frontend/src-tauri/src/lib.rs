@@ -194,15 +194,18 @@ async fn uninstall_app(app: tauri::AppHandle, settings_too: bool) -> Result<(), 
 
 fn forget_settings(app: &tauri::AppHandle) {
     let path = app.path();
-    for dir in [
+    let dirs = [
         path.app_data_dir(),
         path.app_config_dir(),
         path.app_cache_dir(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let _ = std::fs::remove_dir_all(dir);
+    ];
+    // The webview's own processes end a little later than the window, and may
+    // write something until then.
+    for _ in 0..10 {
+        for dir in dirs.iter().flatten() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }
 

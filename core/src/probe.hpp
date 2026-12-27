@@ -143,8 +143,8 @@ public:
         int minor = 0, status = 0;
         const char *msg = nullptr;
         size_t msg_len = 0;
-        phr_header headers[128];
-        size_t num_headers = 128;
+        phr_header headers[256];
+        size_t num_headers = 256;
         int r = phr_parse_response(head.data(), head.size(), &minor, &status,
                                    &msg, &msg_len, headers, &num_headers, 0);
         if (r == -1 || (r == -2 && head.size() > 256 * 1024))

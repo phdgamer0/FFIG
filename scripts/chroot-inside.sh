@@ -31,10 +31,12 @@ case $ID in
         zypper -n --gpg-auto-import-keys refresh
         zypper -n install --no-recommends cmake make gcc-c++ git curl pkgconf python3 nginx openssl \
             xorg-x11-server-Xvfb xauth libboost_headers-devel libopenssl-devel libnghttp2-devel \
-            webkit2gtk3-devel findutils diffutils which tar gzip
+            'pkgconfig(webkit2gtk-4.1)' findutils diffutils which tar gzip
         ;;
     arch)
         sed -i 's/^CheckSpace/#&/' /etc/pacman.conf
+        pacman-key --init
+        pacman-key --populate archlinux
         pacman -Syu --noconfirm --needed cmake make gcc git curl pkgconf python nginx openssl which \
             xorg-server-xvfb xorg-xauth boost libnghttp2 webkit2gtk-4.1
         ;;

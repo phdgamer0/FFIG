@@ -323,9 +323,8 @@ int main(int argc, char *argv[]) {
   }
 
   std::string host, port, path_template;
-  extract_uri_parts(config.url, host, port, path_template, config.is_https);
-
   try {
+    extract_uri_parts(config.url, host, port, path_template, config.is_https);
     // Now passing the full config struct and the extracted path template
     Fuzzer fuzzer(config, host, port, path_template);
 

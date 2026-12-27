@@ -13,6 +13,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <optional>
 #include <openssl/evp.h>
 #include <sstream>
@@ -251,6 +252,15 @@ private:
 private:
   // One copy of the target. All but `auth` and `dead` belong to whoever holds
   // the mutex once the scan is running.
+  // An answer that a server also gives to somebody who is not logged in.
+  struct Doubt {
+    std::string path;
+    int status;
+    size_t size;
+    size_t job;
+    unsigned login; // the session it was sent with
+  };
+
   struct Target {
     using Clock = std::chrono::steady_clock;
     std::string host;
@@ -262,8 +272,11 @@ private:
     std::mutex mutex;
     Clock::time_point answered_at; // start of the last health check it passed
     Clock::time_point revived_at;
-    Clock::time_point session_ok_at; // the same for the session check
     size_t crashes = 0;
+    std::mutex doubt_mutex; // guards what follows
+    std::vector<Doubt> doubts;
+    bool checking = false; // a thread is finding out about the session
+    Clock::time_point next_check;
     std::string name() const {
       return (host.find(':') == std::string::npos ? host : "[" + host + "]") +
              ":" + port;
@@ -480,6 +493,28 @@ private:
 
 private:
   /*
+   *@brief "Keeps an answer until it is known whether the session was alive."
+   *@paragraph "One check settles all answers that came before it, so a scan
+   * full of 403s costs a few checks a second and not one each. before_check is
+   * called if this thread is the one that has to wait for the check."
+   */
+  void hold(Target &t, Doubt doubt, const std::function<void()> &before_check);
+
+private:
+  /*
+   *@brief "Checks the session and records the answers that were held, or
+   * moves their jobs to again_ if they came from a session that had ended."
+   */
+  void settle_doubts(Target &t);
+
+private:
+  /*
+   *@brief "Settles the end of a wave and sends the jobs in again_ again."
+   */
+  void repeat_lost();
+
+private:
+  /*
    *@brief "True if a response is what a server says to a stranger."
    */
   bool looks_logged_out(int status, std::string_view location) const;
@@ -502,6 +537,9 @@ private:
 
 private:
   std::mutex crash_mutex_; // guards what follows
+
+private:
+  std::vector<Doubt> again_; // answers from sessions that had ended
 
 private:
   std::vector<size_t> quarantine_; // jobs in flight when a target went down
@@ -756,6 +794,18 @@ private:
    */
   std::vector<size_t> unclaim_jobs();
 
+private:
+  // While this is not empty a wave works through these jobs only.
+  std::vector<size_t> repeat_;
+
+private:
+  std::atomic<size_t> repeat_index_{0};
+
+private:
+  size_t jobs_in_wave() const {
+    return repeat_.empty() ? total_jobs_ : repeat_.size();
+  }
+
 public:
   /*
    *@brief "Decodes a job index into its words."
@@ -885,6 +935,9 @@ private:
    *@brief "Records the links of a directory index as hits."
    */
   void take_listing_links(const std::string &base_dir, const std::string &html);
+
+private:
+  size_t listed_ = 0; // links taken so far
 
 private:
   /*

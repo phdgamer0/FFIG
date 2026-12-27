@@ -107,7 +107,6 @@ template <typename Stream> class Fuzzer::H2SessionImpl {
     std::chrono::steady_clock::time_point body_start;
     int redirects = 0;
     int retries = 0;
-    int new_sessions = 0; // times it was sent again after a new login
     unsigned login = 0;   // login it was sent with
   };
 
@@ -359,7 +358,6 @@ private:
     slot.job = idx;
     slot.redirects = 0;
     slot.retries = 0;
-    slot.new_sessions = 0;
     parent_->render_path(idx, words_.data(), slot.path);
     return true;
   }
@@ -423,7 +421,7 @@ private:
       // We cancelled it ourselves: the status is good, the body was endless or
       // very slow. Use the announced size, or what came so far.
       slot.size = slot.length.value_or(slot.size);
-    } else if (error_code != NGHTTP2_NO_ERROR) {
+    } else if (error_code != NGHTTP2_NO_ERROR || slot.status == 0) {
       // REFUSED_STREAM means the server never looked at it: free retry.
       slot.state = SlotState::Pending;
       if (error_code != NGHTTP2_REFUSED_STREAM && ++slot.retries > 3) {
@@ -437,14 +435,11 @@ private:
     }
 
     const int status = slot.status;
-    if (slot.login > 0 && slot.new_sessions < 3 &&
-        parent_->looks_logged_out(status, slot.location) &&
-        parent_->session_lost(target_, slot.login)) {
-      slot.new_sessions++;
-      slot.redirects = 0;
-      parent_->render_path(slot.job, words_.data(), slot.path);
-      slot.state = SlotState::Pending;
-      submit(i);
+    if (slot.login > 0 && parent_->looks_logged_out(status, slot.location)) {
+      parent_->hold(target_, {slot.path, status, slot.size, slot.job, slot.login},
+                    [] {});
+      release(i);
+      fill();
       return;
     }
     const bool is_redirect =

@@ -9,7 +9,9 @@
 // headers and body.
 
 #include "probe.hpp"
+#include <algorithm>
 #include <fstream>
+#include <iterator>
 
 namespace {
 
@@ -195,14 +197,55 @@ std::string form_encode(std::string_view s) {
   return out;
 }
 
+void append_utf8(std::string &out, unsigned c) {
+  if (c < 0x80) {
+    out += static_cast<char>(c);
+    return;
+  }
+  if (c < 0x800) {
+    out += static_cast<char>(0xc0 | c >> 6);
+  } else {
+    if (c < 0x10000) {
+      out += static_cast<char>(0xe0 | c >> 12);
+    } else {
+      out += static_cast<char>(0xf0 | c >> 18);
+      out += static_cast<char>(0x80 | (c >> 12 & 63));
+    }
+    out += static_cast<char>(0x80 | (c >> 6 & 63));
+  }
+  out += static_cast<char>(0x80 | (c & 63));
+}
+
 // Reads "key": "string" and "key": 123 pairs at any depth of a JSON text.
 template <typename Values> void learn_json(std::string_view s, Values &values) {
   size_t pos = 0;
+  // The four digits of a \uXXXX whose backslash is at `at`.
+  auto unicode_at = [&](size_t at) -> std::optional<unsigned> {
+    unsigned c = 0;
+    if (at + 6 > s.size() || s[at] != '\\' || s[at + 1] != 'u' ||
+        std::from_chars(s.data() + at + 2, s.data() + at + 6, c, 16).ptr !=
+            s.data() + at + 6)
+      return std::nullopt;
+    return c;
+  };
   auto string_at = [&](std::string &out) {
     for (++pos; pos < s.size() && s[pos] != '"'; ++pos) {
-      if (s[pos] == '\\' && pos + 1 < s.size())
-        ++pos; // enough for \" \\ and \/, which is what tokens contain
-      out += s[pos];
+      if (s[pos] != '\\' || pos + 1 >= s.size()) {
+        out += s[pos];
+      } else if (auto c = unicode_at(pos)) {
+        pos += 5;
+        const auto low = unicode_at(pos + 1);
+        if (*c >= 0xd800 && *c < 0xdc00 && low && *low >= 0xdc00 &&
+            *low < 0xe000) {
+          c = 0x10000 + ((*c - 0xd800) << 10) + (*low - 0xdc00);
+          pos += 6;
+        }
+        append_utf8(out, *c);
+      } else {
+        static constexpr std::string_view escapes = "bfnrt";
+        const size_t i = escapes.find(s[++pos]);
+        out += i == std::string_view::npos ? s[pos] : "\b\f\n\r\t"[i];
+      }
     }
     ++pos;
   };
@@ -227,9 +270,33 @@ template <typename Values> void learn_json(std::string_view s, Values &values) {
   }
 }
 
-// Replaces {{name}}. Throws if a name is unknown.
+std::string json_encode(std::string_view s) {
+  std::string out;
+  Trie::json_escape(s, out);
+  return out;
+}
+
+using Encode = std::string (*)(std::string_view);
+
+// How a value has to be written in a body that is sent with these headers.
+Encode body_encoding(const std::vector<std::string> &headers) {
+  for (const std::string &hdr : headers) {
+    if (!has_prefix(hdr, "Content-Type:"))
+      continue;
+    const std::string type = lower(hdr);
+    if (type.find("json") != std::string::npos)
+      return json_encode;
+    if (type.find("x-www-form-urlencoded") != std::string::npos)
+      return form_encode;
+  }
+  return nullptr;
+}
+
+// Replaces {{name}}. Throws if a name is unknown. The values come from the
+// target, so without an encoding they must not be able to end a line.
 template <typename Values>
-std::string fill_in(std::string_view text, const Values &values) {
+std::string fill_in(std::string_view text, const Values &values,
+                    Encode encode = nullptr) {
   std::string out;
   for (;;) {
     const size_t open = text.find("{{");
@@ -243,7 +310,13 @@ std::string fill_in(std::string_view text, const Values &values) {
     if (it == values.end())
       throw std::runtime_error("No response contained a value for {{" +
                                std::string(name) + "}}");
-    out.append(text, 0, open).append(it->second);
+    out.append(text, 0, open);
+    if (encode)
+      out += encode(it->second);
+    else
+      std::copy_if(it->second.begin(), it->second.end(),
+                   std::back_inserter(out),
+                   [](char c) { return c != '\r' && c != '\n' && c != '\0'; });
     text.remove_prefix(close + 2);
   }
 }
@@ -315,11 +388,11 @@ std::unique_ptr<Fuzzer::Auth>
 Fuzzer::make_auth(const Values &cookies, const Values &values) const {
   // Values go in after the keywords are found, so a token that happens to
   // contain FUZZ stays as it is.
-  auto compile = [&](const std::string &text) {
+  auto compile = [&](const std::string &text, Encode encode = nullptr) {
     Template t = compile_template(text);
     if (logs_in_ && !values.empty())
       for (auto &seg : t.segs)
-        seg.lit = fill_in(seg.lit, values);
+        seg.lit = fill_in(seg.lit, values, encode);
     return t;
   };
   auto auth = std::make_unique<Auth>();
@@ -335,7 +408,7 @@ Fuzzer::make_auth(const Values &cookies, const Values &values) const {
   if (!cookies.empty() && !own_cookie)
     auth->headers.push_back(
         Template{{{"Cookie: " + cookie_line("", cookies), -1}}});
-  auth->body = compile(config_.post_data);
+  auth->body = compile(config_.post_data, body_encoding(config_.headers));
 
   auth->tail = compile_template(" HTTP/1.1\r\n" + host_line_ +
                                 "Connection: keep-alive\r\n");
@@ -491,7 +564,7 @@ void Fuzzer::log_in(Target &t) {
     for (size_t i = 0; i < steps.size(); ++i) {
       Step step = steps[i];
       step.path = fill_in(step.path, values);
-      step.body = fill_in(step.body, values);
+      step.body = fill_in(step.body, values, body_encoding(step.headers));
       for (auto &hdr : step.headers)
         hdr = fill_in(hdr, values);
       const ProbeResult res = send(step);
@@ -556,17 +629,11 @@ bool Fuzzer::looks_logged_out(int status, std::string_view location) const {
 }
 
 bool Fuzzer::session_lost(Target &t, unsigned login) {
-  const auto asked = Target::Clock::now();
   std::lock_guard<std::mutex> lock(t.mutex);
   if (t.auth.load()->login != login)
     return true; // somebody else has logged in again
-  if (stopping_ || t.session_ok_at >= asked)
+  if (stopping_ || session_alive(t))
     return false;
-  const auto started = Target::Clock::now();
-  if (session_alive(t)) {
-    t.session_ok_at = started;
-    return false;
-  }
   try {
     log_in(t);
     notice("The session had ended, logged in again");
@@ -576,4 +643,98 @@ bool Fuzzer::session_lost(Target &t, unsigned login) {
               e.what());
     return false;
   }
+}
+
+void Fuzzer::hold(Target &t, Doubt doubt,
+                  const std::function<void()> &before_check) {
+  {
+    std::lock_guard<std::mutex> lock(t.doubt_mutex);
+    t.doubts.push_back(std::move(doubt));
+    if (stopping_ || t.checking || Target::Clock::now() < t.next_check)
+      return;
+    t.checking = true;
+  }
+  before_check();
+  settle_doubts(t);
+}
+
+void Fuzzer::settle_doubts(Target &t) {
+  using namespace std::chrono_literals;
+  std::vector<Doubt> doubts;
+  {
+    std::lock_guard<std::mutex> lock(t.doubt_mutex);
+    doubts.swap(t.doubts);
+  }
+  const auto started = Target::Clock::now();
+  const unsigned login = t.auth.load()->login;
+  const bool ask = std::any_of(doubts.begin(), doubts.end(),
+                               [&](const Doubt &d) { return d.login == login; });
+  const bool lost = ask && session_lost(t, login);
+  bool failed;
+  {
+    std::lock_guard<std::mutex> lock(crash_mutex_);
+    failed = !failure_.empty();
+  }
+  for (Doubt &d : doubts) {
+    if (failed) {
+      ++dropped_; // the session is gone and there is no new one
+    } else if (!lost && d.login == login) {
+      register_hit(d.path, d.status, d.size, d.job);
+    } else {
+      std::lock_guard<std::mutex> lock(crash_mutex_);
+      again_.push_back(std::move(d));
+    }
+  }
+  const auto now = Target::Clock::now();
+  std::lock_guard<std::mutex> lock(t.doubt_mutex);
+  t.checking = false;
+  // A tenth of one thread's time at most.
+  t.next_check =
+      ask && !lost
+          ? now + std::clamp<Target::Clock::duration>(10 * (now - started),
+                                                      100ms, 2s)
+          : now;
+}
+
+void Fuzzer::repeat_lost() {
+  auto settle = [&] {
+    for (auto &t : targets_)
+      if (!t->doubts.empty())
+        settle_doubts(*t);
+    return std::exchange(again_, {});
+  };
+  std::vector<Doubt> again = settle();
+  for (size_t before = SIZE_MAX; !again.empty() && again.size() < before;) {
+    if (stopping_)
+      break;
+    before = again.size();
+    repeat_.clear();
+    for (const Doubt &d : again)
+      repeat_.push_back(d.job);
+    repeat_index_ = 0;
+    run_wave();
+    again = settle();
+  }
+  // A request that ends the session itself, such as a logout, never gets
+  // further than that, and takes others with it. So send them one by one.
+  for (Doubt &d : again) {
+    for (int tries = 0; tries < 3 && !stopping_; ++tries) {
+      repeat_ = {d.job};
+      repeat_index_ = 0;
+      run_wave();
+      std::vector<Doubt> left = settle();
+      if (left.empty()) {
+        d.job = kNoJob;
+        break;
+      }
+      d = std::move(left.front());
+    }
+    if (d.job == kNoJob)
+      continue;
+    if (stopping_)
+      ++dropped_;
+    else
+      register_hit(d.path, d.status, d.size, d.job);
+  }
+  repeat_.clear();
 }
