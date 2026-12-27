@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 Yazdan Samari
 """End-to-end tests for ffig. Everything runs on localhost.
 
     make && python3 tests/test_engine.py
@@ -13,6 +15,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import socket
 import socketserver
 import ssl
@@ -21,6 +24,8 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
+import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FFIG = os.environ.get("FFIG_BIN", os.path.join(ROOT, "build", "ffig"))
@@ -53,10 +58,34 @@ class Handler(socketserver.StreamRequestHandler):
         h = dict(headers)
         body = self.rfile.read(int(h.get("content-length", 0)))
         self.server.log.append((method, path, headers, body))
+        if method == "CONNECT":
+            return self.tunnel(path)
         self.close = h.get("connection", "").lower() == "close"
         hosts = [v for n, v in headers if n == "host"]
         area, _, word = path.lstrip("/").partition("/")
         return getattr(self, "do_" + area, self.do_default)(word, h, hosts, body)
+
+    def tunnel(self, target):
+        if self.server.refuse_tunnels:
+            self.close = True
+            return self.reply(407, b"who are you")
+        host, _, port = target.rpartition(":")
+        with socket.create_connection((host, int(port))) as up:
+            self.wfile.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
+
+            def pump(src, dst):
+                try:
+                    while data := src.recv(65536):
+                        dst.sendall(data)
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+            back = threading.Thread(target=pump, args=(up, self.connection), daemon=True)
+            back.start()
+            pump(self.connection, up)
+            back.join(5)
+        return False
 
     def reply(self, status, body, reason="X", extra=b""):
         conn = b"close" if self.close else b"keep-alive"
@@ -85,6 +114,29 @@ class Handler(socketserver.StreamRequestHandler):
         if h.get("cookie") != "s=1":
             return self.reply(302, b"", extra=b"Location: /login\r\n")
         return self.do_soft(word, h, hosts, body)
+
+    def do_reflect(self, word, h, hosts, body):
+        if word == "admin":
+            return self.reply(200, b"the admin page")
+        return self.reply(200, f"<p>No page /reflect/{word}, sorry</p>".encode())
+
+    def do_reflectform(self, word, h, hosts, body):
+        return self.reply(200, b"welcome" if body == b"pw=admin" else b"bad: " + body)
+
+    def do_redirect(self, word, h, hosts, body):
+        to = {"relative": "found", "up": "../redirect/./found", "host": "//other.test/redirect/found",
+              "absolute": "http://other.test/redirect/found"}.get(word)
+        if to:
+            return self.reply(302, b"", extra=f"Location: {to}\r\n".encode())
+        return self.reply(200 if word == "found" else 404, b"page")
+
+    def do_longhead(self, word, h, hosts, body):
+        extra = b"".join(b"X-%d: %s\r\n" % (i, b"a" * 400) for i in range(100))
+        return self.reply(200, b"ok", extra=extra)
+
+    def do_slow(self, word, h, hosts, body):
+        time.sleep(0.05)
+        return self.reply(200 if word == "w1" else 404, b"slow")
 
     def do_samesize(self, word, h, hosts, body):
         return self.reply(200 if word == "admin" else 403, b"twelve bytes")
@@ -150,8 +202,42 @@ class Handler(socketserver.StreamRequestHandler):
     def do_listing(self, word, h, hosts, body):
         if word == "":
             return self.reply(200, b'<title>Index of /listing/</title><a href="../">'
-                                   b'</a><a href="notes.txt">n</a>')
+                                   b'</a><a href="notes.txt">n</a><a href="sub/">s</a>')
+        if word == "sub/deep":
+            return self.reply(200, b"deep page")
         return self.reply(404, b"not found")
+
+
+    # A site behind a login: a form with a CSRF token, a session cookie that is
+    # only good for a number of requests, and a page that logs out.
+    def do_app(self, word, h, hosts, body):
+        cookies = dict(c.split("=", 1) for c in h.get("cookie", "").split("; ") if "=" in c)
+        sessions = self.server.sessions
+        if word == "login" and body:
+            form = urllib.parse.parse_qs(body.decode())
+            good = {"csrf": ["t&k<1>"], "user": ["ann"], "pass": ["p w&d"], "go": ["1"]}
+            if cookies.get("pre") != "1" or form != good:
+                return self.reply(200, b'<form><input type=password name=pass></form>')
+            sid = f"s{len(sessions)}"
+            sessions[sid] = self.server.session_length
+            return self.reply(302, b"", extra=f"Set-Cookie: sid={sid}; HttpOnly\r\n"
+                                              "Location: home\r\n".encode())
+        left = sessions.get(cookies.get("sid"), 0)
+        if word == "login" and left <= 0:
+            return self.reply(200, b"""<!-- <form> --><form action="/search"><input name=q></form>
+                <form method="POST"><input type=hidden name="csrf" value='t&amp;k&lt;1&gt;'>
+                <input name=user><input type="password" name="pass">
+                <input type=checkbox name=stay><button name=go value=1>In</button></form>""",
+                extra=b"Set-Cookie: pre=1; Path=/\r\n")
+        if left <= 0:
+            return self.reply(302, b"", extra=b"Location: /app/login?next=x\r\n")
+        sessions[cookies["sid"]] = 0 if word == "logout" else left - 1
+        if word == "token":
+            return self.reply(200, b'{"data": {"access_token": "abc\\/1", "n": 5}}')
+        if word == "api":
+            good = h.get("authorization") == "Bearer abc/1"
+            return self.reply(200 if good else 403, b"api")
+        return self.reply(200 if word in ("home", "login", "secret") else 404, b"app page")
 
 
 class Server(socketserver.ThreadingTCPServer):
@@ -159,15 +245,20 @@ class Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
     request_queue_size = 256
 
-    def __init__(self, tls=False):
+    def __init__(self, tls=False, address="127.0.0.1"):
+        if ":" in address:
+            self.address_family = socket.AF_INET6
+        self.refuse_tunnels = False
         self.log = []
+        self.sessions = {}
+        self.session_length = 10**9
         self.stop = threading.Event()
         self.tls = None
         if tls:
             self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             self.tls.load_cert_chain(os.path.join(CERTS, "cert.pem"),
                                      os.path.join(CERTS, "key.pem"))
-        super().__init__(("127.0.0.1", 0), Handler)
+        super().__init__((address, 0), Handler)
         self.port = self.server_address[1]
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -226,9 +317,9 @@ class EngineTest(unittest.TestCase):
         except subprocess.TimeoutExpired:
             self.fail(f"ffig did not finish within {limit} s: {args}")
 
-    def scan(self, url, words, *args, limit=30):
+    def scan(self, url, words, *args, limit=30, code=0):
         res = Result(self.raw("-u", url, "-w", self.wordlist(words), "-l", *args, limit=limit))
-        self.assertEqual(res.code, 0, res.stderr)
+        self.assertEqual(res.code, code, res.stderr)
         return res
 
 
@@ -247,6 +338,18 @@ class AutoFilter(EngineTest):
     def test_probe_sends_user_headers(self):
         res = self.scan(f"{self.base}/login/FUZZ", WORDS, "-H", "Cookie: s=1")
         self.assertEqual(list(res.hits), ["/login/admin"])
+
+    def test_page_that_repeats_the_path(self):
+        words = [w * n for w in ("a", "bc") for n in (1, 7, 30, 60)] + ["admin", "with space"]
+        for extra in ([], ["-R", "-D", "1"]):
+            with self.subTest(extra=extra):
+                res = self.scan(f"{self.base}/reflect/FUZZ", words, *extra)
+                self.assertEqual(list(res.hits), ["/reflect/admin"])
+
+    def test_page_that_repeats_the_body(self):
+        res = self.scan(f"{self.base}/reflectform", ["a", "admin", "b" * 40],
+                        "-X", "POST", "-d", "pw=FUZZ")
+        self.assertEqual(list(res.hits), ["/reflectform [admin]"])
 
     def test_same_size_with_another_status_is_kept(self):
         res = self.scan(f"{self.base}/samesize/FUZZ", WORDS)
@@ -280,6 +383,61 @@ class Requests(EngineTest):
                 self.scan(f"{self.base}/x/FUZZ", ["hello"], "-M", name)
                 self.assertIn(f"/x/{want}", [path for _, path, _, _ in self.http.log])
 
+    def sent(self):
+        return [path for _, path, _, _ in self.http.log]
+
+    def test_words_are_encoded_in_the_path_only(self):
+        self.scan(f"{self.base}/x/FUZZ", ["foo bar", "#c", "a%2Fb?q='1'", "caf\u00e9"], "-A",
+                  "-H", "X-Word: FUZZ")
+        self.assertEqual(sorted(self.sent()),
+                         ["/x/%23c", "/x/a%2Fb?q='1'", "/x/caf%C3%A9", "/x/foo%20bar"])
+        self.assertIn("foo bar", [v for _, _, h, _ in self.http.log for n, v in h if n == "x-word"])
+
+    def test_redirects_are_resolved(self):
+        for word in ("relative", "up", "host", "absolute"):
+            with self.subTest(word):
+                res = self.scan(f"{self.base}/redirect/FUZZ", [word], "-r", "-A")
+                self.assertEqual(list(res.hits), ["/redirect/found"])
+
+    def test_long_response_head(self):
+        for extra in ([], ["-p", "4"]):
+            with self.subTest(extra=extra):
+                res = self.scan(f"{self.base}/longhead/FUZZ", ["a", "b", "c"], "-A", *extra)
+                self.assertEqual(len(res.hits), 3)
+
+    def test_ipv6(self):
+        try:
+            server = Server(address="::1")
+        except OSError:
+            self.skipTest("no IPv6 on this machine")
+        try:
+            res = self.scan(f"http://[::1]:{server.port}/soft/FUZZ", WORDS)
+            self.assertEqual(list(res.hits), ["/soft/admin"])
+            self.assertIn(("host", f"[::1]:{server.port}"), server.log[0][2])
+        finally:
+            server.end()
+
+    def test_wordlist_lines(self):
+        # Every position modulo the index stride, blank lines, CRLF, no final newline.
+        path = self.wordlist([])
+        with open(path, "wb") as f:
+            f.write(b"\r\n".join(b"w%d%s" % (i, b"\r\n" * (i % 3)) for i in range(50)))
+        renamed = path + ":with:colons"
+        os.rename(path, renamed)
+        self.raw("-u", f"{self.base}/x/FUZZ", "-w", renamed + ":FUZZ", "-A")
+        self.assertEqual(sorted(self.sent()), sorted(f"/x/w{i}" for i in range(50)))
+
+    def test_wordlist_from_a_pipe(self):
+        subprocess.run([FFIG, "-u", f"{self.base}/x/FUZZ", "-w", "/dev/stdin", "-A"],
+                       input=b"one\ntwo", capture_output=True, timeout=30)
+        self.assertEqual(sorted(self.sent()), ["/x/one", "/x/two"])
+
+    def test_size_ranges(self):
+        for sizes, hits in (("0-9999999999", 1), ("1-2,5", 0)):
+            with self.subTest(sizes):
+                res = self.scan(f"{self.base}/soft/FUZZ", ["admin"], "-A", "-S", sizes)
+                self.assertEqual(len(res.hits), hits)
+
     def test_awkward_responses(self):
         words = ["a", "big", "b", "chunked", "c", "close", "d", "nolength", "e"]
         want = {f"/awkward/{w}" for w in ("big", "chunked", "close", "nolength")}
@@ -296,6 +454,64 @@ class Requests(EngineTest):
             with self.subTest(depth=depth):
                 res = self.scan(f"{self.base}/none/FUZZ", words, "-A", "-c", "404", "-p", depth)
                 self.assertEqual(len(res.hits), len(words))
+
+
+class Proxy(EngineTest):
+    def setUp(self):
+        super().setUp()
+        self.https.log.clear()
+        self.proxy = Server()
+        self.addCleanup(self.proxy.end)
+
+    def test_plain_http(self):
+        res = self.scan(f"{self.base}/soft/FUZZ", ["a"], "-x", f"http://127.0.0.1:{self.proxy.port}/",
+                        "-A", "-c", "404")
+        self.assertEqual(list(res.hits), ["/soft/a"])
+        self.assertEqual(self.proxy.log[0][1], f"{self.base}/soft/a")
+
+    def test_https_uses_a_tunnel(self):
+        for extra in ([], ["-p", "4"]):
+            with self.subTest(extra=extra):
+                res = self.scan(f"{self.tls_base}/soft/FUZZ", WORDS, *extra,
+                                "-x", f"127.0.0.1:{self.proxy.port}")
+                self.assertEqual(list(res.hits), ["/soft/admin"])
+        self.assertEqual({(m, p) for m, p, _, _ in self.proxy.log},
+                         {("CONNECT", f"127.0.0.1:{self.https.port}")})
+        self.assertTrue(all(p.startswith("/soft/") for _, p, _, _ in self.https.log))
+
+    def test_refused_tunnel_is_reported(self):
+        self.proxy.refuse_tunnels = True
+        res = self.scan(f"{self.tls_base}/soft/FUZZ", ["a"], "-x", f"127.0.0.1:{self.proxy.port}",
+                        code=1)
+        self.assertIn("407", " ".join(e["msg"] for e in res.events if e["t"] == "log"))
+
+
+class Endings(EngineTest):
+    def test_unreachable_target_is_an_error(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))  # bound but not listening
+            res = self.scan(f"http://127.0.0.1:{s.getsockname()[1]}/FUZZ", ["a", "b"], code=1)
+        self.assertEqual(res.dropped, 2)
+
+    def test_interrupt_keeps_the_results(self):
+        words = self.wordlist([f"w{i}" for i in range(5000)])
+        for url in (self.base, self.tls_base):
+            for live in ([], ["-l"]):
+                with self.subTest(url=url, live=live):
+                    proc = subprocess.Popen(
+                        [FFIG, "-u", f"{url}/slow/FUZZ", "-w", words, "-t", "4", *live],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+                    time.sleep(1.5)
+                    proc.send_signal(signal.SIGINT)
+                    out, _ = proc.communicate(timeout=5)
+                    self.assertEqual(proc.returncode, 130)
+                    if live:
+                        last = json.loads(out.splitlines()[-1])
+                        self.assertEqual(last["t"], "done")
+                        self.assertLess(last["done"], 5000)
+                    else:
+                        self.assertIn('"name":"w1","is_hit":true', out)
 
 
 class Recursion(EngineTest):
@@ -332,12 +548,247 @@ class Recursion(EngineTest):
 
     def test_listing_is_read_from_the_scanned_directory(self):
         res = self.scan(f"{self.base}/listing/FUZZ", self.WORDS)
-        self.assertEqual(set(res.hits), {"/listing/notes.txt"})
+        self.assertEqual(set(res.hits), {"/listing/notes.txt", "/listing/sub"})
+
+    def test_listing_directories_are_scanned(self):
+        res = self.scan(f"{self.base}/listing/FUZZ", ["deep"], "-R")
+        self.assertEqual(set(res.hits), {"/listing/notes.txt", "/listing/sub", "/listing/sub/deep"})
+
+
+class Login(EngineTest):
+    def setUp(self):
+        super().setUp()
+        self.http.sessions.clear()
+        self.http.session_length = 10**9
+        self.form = ["-L", f"{self.base}/app/login", "-U", "ann:p w&d"]
+
+    def test_form(self):
+        for extra in ([], ["-p", "8"], ["-H", "Cookie: own=1"]):
+            with self.subTest(extra=extra):
+                res = self.scan(f"{self.base}/app/FUZZ", ["a", "secret", "b"], *self.form, *extra)
+                self.assertEqual(list(res.hits), ["/app/secret"])
+
+    def test_password_from_the_environment(self):
+        with unittest.mock.patch.dict(os.environ, FFIG_PASSWORD="p w&d"):
+            res = self.scan(f"{self.base}/app/FUZZ", ["secret"], *self.form[:2], "-U", "ann")
+        self.assertEqual(list(res.hits), ["/app/secret"])
+
+    def test_session_that_ends_is_renewed(self):
+        words = [f"w{i}" for i in range(500)] + ["secret", "logout"]
+        words[100:100] = ["logout"]
+        self.http.session_length = 60
+        for depth in ("1", "8"):
+            with self.subTest(depth=depth):
+                self.http.sessions.clear()
+                res = self.scan(f"{self.base}/app/FUZZ", words, *self.form, "-A", "-p", depth,
+                                "-t", "4", "-c", "200,302,404")
+                self.assertEqual(len(res.hits), len(set(words)))
+                self.assertEqual({s for s, _ in res.hits.values()}, {200, 404})
+                self.assertGreater(len(self.http.sessions), 5)
+
+    def test_wrong_password_ends_the_scan(self):
+        res = self.scan(f"{self.base}/app/FUZZ", ["a"], *self.form[:2], "-U", "ann:no", code=1)
+        self.assertIn("Login failed", res.stderr)
+
+    def test_steps(self):
+        steps = self.wordlist(["GET /app/login", "", "###", "POST /app/login HTTP/1.1",
+                               "Content-Type: application/x-www-form-urlencoded", "",
+                               "csrf=t%26k%3C1%3E&user={{user}}&pass=p+w%26d&go=1",
+                               "### now with the session", "GET /app/token"])
+        res = self.scan(f"{self.base}/app/FUZZ", ["a", "api"], "-q", steps, "-U", "ann:x",
+                        "-H", "Authorization: Bearer {{access_token}}")
+        self.assertEqual(list(res.hits), ["/app/api"])
+
+    def test_unknown_value_is_an_error(self):
+        res = self.scan(f"{self.base}/app/FUZZ", ["a"], *self.form, "-d", "{{nope}}", code=1)
+        self.assertIn("{{nope}}", res.stderr)
+
+
+# Goes down for good at /boom<anything>, and at /fire once it has seen /load.
+# /mute hangs up without a word, a quote in the path is a server error.
+FRAGILE = """
+import os, socket, sys, time
+while True:
+    try:
+        s = socket.create_server(("127.0.0.1", int(sys.argv[1])))
+        break
+    except OSError:  # the one that is being replaced has not quite gone
+        time.sleep(0.02)
+loaded = False
+while True:
+    c, _ = s.accept()
+    c.settimeout(5)
+    f = c.makefile("rwb")
+    try:
+        while line := f.readline():
+            path = line.split()[1].decode()
+            while f.readline() not in (b"\\r\\n", b""):
+                pass
+            if "boom" in path or (loaded and "fire" in path):
+                os._exit(1)
+            loaded |= "load" in path
+            if "mute" in path:
+                break
+            code = 500 if "'" in path else 200 if "good" in path else 404
+            f.write(b"HTTP/1.1 %d X\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nhi" % code)
+            f.flush()
+            break
+    except OSError:
+        pass
+    try:
+        f.close()
+    except OSError:
+        pass
+    c.close()
+"""
+
+
+class Crashes(EngineTest):
+    def setUp(self):
+        super().setUp()
+        self.work = tempfile.mkdtemp(dir=self.dir.name)
+        self.script = os.path.join(self.work, "fragile.py")
+        with open(self.script, "w") as f:
+            f.write(FRAGILE)
+        pid = f"{self.work}/$FFIG_PORT.pid"
+        self.reset = (f"test -e {pid} && kill -9 $(cat {pid}); "
+                      f"python3 {self.script} $FFIG_PORT & echo $! > {pid}")
+        self.triage = os.path.join(self.work, "triage")
+        self.addCleanup(self.stop_all)
+
+    def stop_all(self):
+        for name in os.listdir(self.work):
+            if name.endswith(".pid"):
+                with open(os.path.join(self.work, name)) as f:
+                    try:
+                        os.kill(int(f.read()), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    def fragile(self):
+        port = free_port()
+        subprocess.run(["sh", "-c", self.reset], env={**os.environ, "FFIG_PORT": str(port)})
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), 1).close()
+                return port
+            except OSError:
+                time.sleep(0.05)
+        self.fail("the test server did not start")
+
+    def crashes(self, res):
+        return [e["msg"] for e in res.events if e["t"] == "crash"]
+
+    def requests(self, name):
+        """Request lines in a reproducer."""
+        with open(os.path.join(self.triage, name)) as f:
+            source = f.read()
+        found = {}
+        exec(source[:source.index("import socket")], found)
+        return [r.split(b"\r\n")[0].decode() for r in found["REQUESTS"]]
+
+    def test_scan_goes_on_after_a_crash(self):
+        port = self.fragile()
+        words = [f"w{i}" for i in range(300)] + ["good1", "good2"]
+        words[150:150] = ["boom1", "good3"]
+        words[250:250] = ["boom2"]
+        # The server takes one client at a time, so 40 also checks that no
+        # connection keeps it waiting.
+        for connections, depth in (("8", "1"), ("8", "4"), ("40", "1")):
+            with self.subTest(connections=connections, depth=depth):
+                res = self.scan(f"http://127.0.0.1:{port}/FUZZ", words, "-K", self.reset, "-A",
+                                "-c", "200,404", "-t", connections, "-p", depth)
+                self.assertEqual(len(res.hits), len(words) - 2)
+                self.assertEqual(res.dropped, 2)
+                self.assertEqual(sorted(self.crashes(res)),
+                                 ["The target went down: /boom1", "The target went down: /boom2"])
+
+    def test_reproducer_is_shortened_and_works(self):
+        port = self.fragile()
+        res = self.scan(f"http://127.0.0.1:{port}/FUZZ", ["a", "xx-boom-yy", "b"], "-A",
+                        "-K", self.reset, "-G", self.triage, "-H", "X-Useless: 1")
+        self.assertEqual(self.requests("crash-001.py"), ["GET /boom HTTP/1.1"])
+        path = os.path.join(self.triage, "crash-001.py")
+        self.assertNotIn("X-Useless", open(path).read())
+        self.assertIn("crash-001.py", self.crashes(res)[0])
+        run = subprocess.run(["python3", path], capture_output=True, text=True, timeout=30)
+        self.assertIn("NO, it is down", run.stdout, run.stderr)
+
+    def test_crash_that_takes_two_requests(self):
+        port = self.fragile()
+        words = [f"w{i}" for i in range(100)]
+        words[20:20] = ["load"]
+        words[60:60] = ["fire"]
+        self.scan(f"http://127.0.0.1:{port}/FUZZ", words, "-A", "-K", self.reset,
+                  "-G", self.triage, "-t", "2", limit=60)
+        self.assertEqual(self.requests("crash-001.py"),
+                         ["GET /load HTTP/1.1", "GET /fire HTTP/1.1"])
+
+    def test_silence_and_server_errors(self):
+        port = self.fragile()
+        res = self.scan(f"http://127.0.0.1:{port}/FUZZ", ["a", "mute", "it's", "that's"],
+                        "-A", "-G", self.triage)
+        self.assertEqual(self.requests("crash-001.py"), ["GET /mute HTTP/1.1"])
+        self.assertEqual(self.requests("crash-002.py"), ["GET /' HTTP/1.1"])
+        self.assertEqual(len(self.crashes(res)), 2)  # both quotes are one bug
+
+    def test_copies_share_the_work(self):
+        ports = [self.fragile() for _ in range(3)]
+        words = [f"w{i}" for i in range(900)] + ["good"]
+        words[450:450] = ["boom"]
+        report = os.path.join(self.work, "report.html")
+        copies = [a for p in ports[1:] for a in ("-C", f"127.0.0.1:{p}")]
+        res = self.scan(f"http://127.0.0.1:{ports[0]}/FUZZ", words, *copies, "-A", "-t", "9",
+                        "-K", self.reset, "-c", "200,404", "-o", report)
+        self.assertEqual(len(res.hits), len(words) - 1)
+        with open(report) as f:
+            text = f.read()
+        self.assertIn("The target went down", text)
+        self.assertEqual(text.count("<th>Copy</th>"), 2)
+
+    def test_copy_that_stays_down(self):
+        ports = [self.fragile() for _ in range(2)]
+        words = [f"w{i}" for i in range(400)]
+        words[200:200] = ["boom"]
+        reset = f"test $FFIG_PORT = {ports[0]} || exit 0; {self.reset}"
+        res = self.scan(f"http://127.0.0.1:{ports[0]}/FUZZ", words, "-C", f"127.0.0.1:{ports[1]}",
+                        "-A", "-K", reset, "-c", "200,404", "-t", "4", "-T", "2", limit=60)
+        self.assertEqual(len(res.hits), len(words) - 1)
+
+    def test_target_that_stays_down_ends_the_scan(self):
+        port = self.fragile()
+        res = self.scan(f"http://127.0.0.1:{port}/FUZZ", ["boom"] + ["a"] * 200, "-A", "-t", "2",
+                        "-K", "false", "-T", "1", code=1)
+        self.assertIn("did not come back", res.stderr)
+
+
+class Report(EngineTest):
+    def test_report(self):
+        path = os.path.join(self.dir.name, "report.html")
+        words = WORDS + ["<b>"]
+        for live in ([], ["-l"]):
+            with self.subTest(live=live):
+                run = self.raw("-u", f"{self.base}/soft/FUZZ", "-w", self.wordlist(words), *live,
+                               "-o", path, "-H", "Authorization: Bearer hunter2", "-H", "X-W: FUZZ")
+                self.assertEqual(run.returncode, 0, run.stderr)
+                with open(path) as f:
+                    text = f.read()
+                self.assertIn("every request was answered", text)
+                self.assertIn("<th>Requests answered</th><td>6</td>", text)
+                self.assertIn("<code>/soft/admin</code>", text)
+                self.assertIn("X-W: FUZZ", text)
+                self.assertNotIn("hunter2", text)
+                self.assertNotIn("<b>", text)
+
+    def test_unwritable_report_is_refused_at_once(self):
+        res = self.scan(f"{self.base}/soft/FUZZ", ["a"], "-o", "/does/not/exist.html", code=1)
+        self.assertIn("Cannot write", res.stderr)
+        self.assertEqual(self.http.log, [])
 
 
 class Timeouts(EngineTest):
     def test_silent_server(self):
-        res = self.scan(f"{self.base}/silent/FUZZ", ["a"], "-T", "1", limit=20)
+        res = self.scan(f"{self.base}/silent/FUZZ", ["a"], "-T", "1", limit=20, code=1)
         self.assertEqual(res.dropped, 1)
         self.assertEqual(res.hits, {})
 
@@ -345,7 +796,7 @@ class Timeouts(EngineTest):
         with socket.create_server(("127.0.0.1", 0)) as s:
             for extra in ([], ["--http2"]):
                 self.scan(f"https://127.0.0.1:{s.getsockname()[1]}/FUZZ", ["a"], "-T", "1",
-                          *extra, limit=20)
+                          *extra, limit=20, code=1)
 
     def test_trickling_bodies_are_still_reported(self):
         for extra in ([], ["-p", "4"]):
@@ -357,7 +808,7 @@ class Timeouts(EngineTest):
                 self.assertEqual(res.dropped, 0)
 
     def test_trickling_headers(self):
-        res = self.scan(f"{self.base}/drip/FUZZ", ["headers"], "-T", "1", limit=20)
+        res = self.scan(f"{self.base}/drip/FUZZ", ["headers"], "-T", "1", limit=20, code=1)
         self.assertEqual(res.dropped, 1)
 
 
@@ -371,9 +822,13 @@ class Arguments(EngineTest):
             "pipeline": ["-p", "no"], "depth": ["-D", "-1"],
             "mode": ["-m", "clusterbom"], "mutator": ["-M", "md55"],
             "codes": ["-c", "200,abc"], "range": ["-S", "9-1"],
+            "socks proxy": ["-x", "socks5://127.0.0.1:1"],
             "missing wordlist": ["-w", "/does/not/exist"],
             "empty wordlist": ["-w", self.wordlist([])],
             "unused keyword": ["-w", words + ":OTHER"],
+            "login on another host": ["-L", "http://other.test/login", "-U", "a:b"],
+            "missing steps": ["-q", "/does/not/exist"],
+            "copies over http2": ["-C", "127.0.0.1:1", "-2"],
         }
         for name, extra in cases.items():
             with self.subTest(name):
@@ -447,11 +902,23 @@ class Http2(EngineTest):
         return res
 
     def test_soft_404_is_hidden(self):
-        # Over cleartext the probe speaks HTTP/1.1, which an h2-only port
-        # refuses, so the filter is only expected to work over TLS.
+        for base in self.bases:
+            with self.subTest(base=base):
+                res = self.scan_h2(base, f"{base}/soft/FUZZ", WORDS)
+                self.assertEqual(res.hits, {"/soft/admin": (200, len(b"the admin page"))})
+
+    def test_probe_sends_headers_and_body(self):
+        for base in self.bases:
+            with self.subTest(base=base):
+                res = self.scan_h2(base, f"{base}/form", WORDS, "-X", "POST", "-d", "pw=FUZZ")
+                self.assertEqual(list(res.hits), ["/form [admin]"])
+                res = self.scan_h2(base, f"{base}/login/FUZZ", WORDS, "-H", "Cookie: s=1")
+                self.assertEqual(list(res.hits), ["/login/admin"])
+
+    def test_relative_redirect(self):
         base = self.bases[1]
-        res = self.scan_h2(base, f"{base}/soft/FUZZ", WORDS)
-        self.assertEqual(res.hits, {"/soft/admin": (200, len(b"the admin page"))})
+        res = self.scan_h2(base, f"{base}/redirect/FUZZ", ["relative"], "-r", "-A")
+        self.assertEqual(list(res.hits), ["/redirect/found"])
 
     def test_awkward_responses(self):
         for base in self.bases:
@@ -467,6 +934,15 @@ class Http2(EngineTest):
         res = self.scan_h2(base, f"{base}/none", WORDS, "-H", "Host: FUZZ.test", "-t", "1")
         self.assertEqual(res.hits, {"/none [admin]": (200, len(b"the admin site"))})
 
+    def test_session_that_ends_is_renewed(self):
+        words = [f"w{i}" for i in range(300)] + ["secret"]
+        base = self.bases[1]  # logging in takes HTTP/1.1, the h2c port has none
+        self.http.session_length = 60
+        res = self.scan_h2(base, f"{base}/app/FUZZ", words, "-A", "-L", "/app/login",
+                           "-U", "ann:p w&d", "-t", "2", "-p", "10", "-c", "200,302,404")
+        self.assertEqual(len(res.hits), len(words))
+        self.assertEqual({s for s, _ in res.hits.values()}, {200, 404})
+
     def test_trickling_bodies_are_still_reported(self):
         for base in self.bases:
             with self.subTest(base=base):
@@ -478,7 +954,7 @@ class Http2(EngineTest):
 
     def test_silent_backend(self):
         base = self.bases[1]
-        res = self.scan_h2(base, f"{base}/silent/FUZZ", ["a", "b"], "-T", "1", limit=20)
+        res = self.scan_h2(base, f"{base}/silent/FUZZ", ["a", "b"], "-T", "1", limit=20, code=1)
         self.assertEqual(res.dropped, 2)
 
     def test_every_word_is_accounted_for(self):
