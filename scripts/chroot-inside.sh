@@ -29,7 +29,7 @@ case $ID in
         ;;
     opensuse*)
         zypper -n --gpg-auto-import-keys refresh
-        zypper -n install --no-recommends cmake make gcc-c++ git curl pkgconf python3 nginx openssl \
+        zypper -n install --no-recommends --force-resolution cmake make gcc-c++ git curl pkgconf python3 nginx openssl \
             xorg-x11-server-Xvfb xauth libboost_headers-devel libopenssl-devel libnghttp2-devel \
             'pkgconfig(webkit2gtk-4.1)' findutils diffutils which tar gzip
         ;;
@@ -59,8 +59,16 @@ useradd -m tester
 chown -R tester /src/tests
 as_tester() { su tester -s /bin/bash -c "cd /src && export LANG=C.UTF-8 PATH=$PATH && $1"; }
 
-# The archive says which packages it needs, and those are all that is needed.
 if ldd build/ffig frontend/src-tauri/target/release/ffigui | grep 'not found'; then exit 1; fi
+# The packages the installer tells people to install came in with the ones for
+# building. If one did not, it has another name here.
+needs=$(sed -n "s/^${TARGET%%-*}: .* \(install\|--needed\) //p" scripts/needs)
+echo "Needs: $needs"
+case $ID in
+    debian | ubuntu | kali) dpkg -s $needs > /dev/null ;;
+    fedora | opensuse*) rpm -q --whatprovides $needs ;;
+    arch) pacman -Q $needs ;;
+esac
 
 as_tester 'FFIG_REQUIRE_NGINX=1 python3 tests/test_engine.py'
 as_tester "xvfb-run -a python3 tests/test_install.py dist/ffig-$TARGET-x86_64.tar.gz --app"
