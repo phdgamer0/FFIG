@@ -67,3 +67,6 @@ jobs:
         run: npm run build
       - name: Check the Rust side
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+  packages:
+    uses: ./.github/workflows/packages.yml

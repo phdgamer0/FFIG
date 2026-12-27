@@ -1,0 +1,6 @@
+arch: sudo pacman -S --needed webkit2gtk-4.1 libnghttp2 openssl curl
+debian: sudo apt install libwebkit2gtk-4.1-0 libnghttp2-14 openssl curl
+fedora: sudo dnf install webkit2gtk4.1 libnghttp2 openssl-libs curl
+kali: sudo apt install libwebkit2gtk-4.1-0 libnghttp2-14 openssl curl
+opensuse: sudo zypper install libwebkit2gtk-4_1-0 libnghttp2-14 libopenssl3 curl
+ubuntu: sudo apt install libwebkit2gtk-4.1-0 libnghttp2-14 openssl curl

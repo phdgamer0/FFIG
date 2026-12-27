@@ -21,18 +21,14 @@ debug:
 		-DCMAKE_EXPORT_COMPILE_COMMANDS=ON
 	@cmake --build $(BUILD_DIR) --parallel 6
 
-# Engine and app for other machines, in dist/. They need libraries at least as
-# new as the ones here, so build on the oldest system they have to run on.
-# Run "npm ci" in frontend/ first.
+# Engine and app in one archive, dist/ffig-TARGET-x86_64.tar.gz, with an
+# installer. TARGET is this distribution, see scripts/needs. Run "npm ci" in
+# frontend/ first.
+TARGET ?= $(shell . /etc/os-release && echo $$ID)
 package:
 	@$(MAKE) release NATIVE=OFF
-	@cd frontend && npm run tauri build -- --bundles deb,rpm
-	@mkdir -p dist
-	@cp frontend/src-tauri/target/release/bundle/deb/*.deb \
-		frontend/src-tauri/target/release/bundle/rpm/*.rpm dist/
-	@tar -czf dist/ffig-linux-$$(uname -m).tar.gz LICENSE README.md SECURITY.md \
-		-C $(CURDIR)/build ffig -C $(CURDIR)/frontend/src-tauri/target/release ffigui
-	@ls -l dist
+	@cd frontend && npm run tauri build -- --no-bundle
+	@scripts/package.sh $(TARGET)
 
 clean:
 	@echo "Cleaning build directory..."

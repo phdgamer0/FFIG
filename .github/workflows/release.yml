@@ -1,43 +1,39 @@
 name: Release
 
-# Builds the packages for a tag such as v0.2.0 and attaches them to a draft
-# release, or keeps them as an artifact when started by hand.
+# A tag such as V1.0.0 publishes a release with one archive per distribution.
+# "ffig --update" reads latest.txt and checks its signature.
 on:
   push:
-    tags: ["v*"]
-  workflow_dispatch:
+    tags: ["V*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   packages:
-    # The packages run on systems at least as new as this one.
+    uses: ./.github/workflows/packages.yml
+
+  release:
+    needs: packages
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/download-artifact@v4
         with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-      - name: Install dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake g++ libboost-dev libssl-dev libnghttp2-dev pkg-config \
-            libwebkit2gtk-4.1-dev librsvg2-dev libxdo-dev libayatana-appindicator3-dev
-          cd frontend && npm ci
-      - name: Build
-        run: make package
-      - name: Test the packaged engine
-        run: python3 tests/test_engine.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: packages
-          path: dist/*
-      - name: Draft a release
-        if: github.ref_type == 'tag'
+          pattern: ffig-*
+          path: out
+          merge-multiple: true
+      - name: Sign
+        env:
+          SIGNING_KEY: ${{ secrets.FFIG_SIGNING_KEY }}
+        run: scripts/sign-release.sh "${GITHUB_REF_NAME#V}" out
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --draft --generate-notes
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "ffig ${GITHUB_REF_NAME#V}" \
+            --notes-file RELEASE_NOTES.md out/*
+          gh release edit "$GITHUB_REF_NAME" --draft=false --latest

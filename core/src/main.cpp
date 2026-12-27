@@ -7,6 +7,7 @@
 #include <getopt.h>
 #include <iostream>
 #include <string>
+#include <update.hpp>
 #include <vector>
 #ifdef __linux__
 #include <sys/prctl.h>
@@ -90,6 +91,12 @@
 // written there as standalone Python scripts.
 // -o, --report         : HTML report of what was tested and found.
 
+// --- THE PROGRAM ITSELF ---
+// --version            : Print the version.
+// --update             : Install the latest release over this one.
+// --uninstall          : Remove ffig and ffigui. --purge also removes the
+// app's saved settings.
+
 // --- ELECTRON INTERFACE INTERACTION ---
 // -l, --live           : Newline-delimited JSON events on stdout instead of
 // the text output. One object per line, "t" names the kind:
@@ -164,6 +171,7 @@ int main(int argc, char *argv[]) {
   // Added 'S' for match-size, 'F' for filter-size
   const char *const short_opts = "u:w:X:H:d:t:M:c:f:S:F:lx:rRD:m:T:Ap:2L:U:q:C:K:G:o:";
 
+  enum { kVersion = 256, kUpdate, kUninstall, kPurge };
   const option long_opts[] = {
       {"url", required_argument, nullptr, 'u'},
       {"wordlist", required_argument, nullptr, 'w'},
@@ -193,6 +201,10 @@ int main(int argc, char *argv[]) {
       {"reset", required_argument, nullptr, 'K'},
       {"triage", required_argument, nullptr, 'G'},
       {"report", required_argument, nullptr, 'o'},
+      {"version", no_argument, nullptr, kVersion},
+      {"update", no_argument, nullptr, kUpdate},
+      {"uninstall", no_argument, nullptr, kUninstall},
+      {"purge", no_argument, nullptr, kPurge},
       {nullptr, no_argument, nullptr, 0}};
 
   int opt;
@@ -290,6 +302,15 @@ int main(int argc, char *argv[]) {
     case 'o':
       config.report_file = optarg;
       break;
+    case kVersion:
+      std::cout << "ffig " FFIG_VERSION "\n";
+      return 0;
+    case kUpdate:
+      return self_update();
+    case kUninstall:
+      return self_uninstall(false);
+    case kPurge:
+      return self_uninstall(true);
     default:
       print_usage();
       break;

@@ -1,6 +1,6 @@
 [package]
 name = "ffigui"
-version = "0.1.0"
+version = "1.0.0"
 description = "Desktop GUI for the ffig web content fuzzer"
 authors = ["Yazdan Samari"]
 license = "AGPL-3.0-or-later"

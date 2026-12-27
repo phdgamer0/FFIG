@@ -6,10 +6,39 @@
 
 FFIG is a web content fuzzer written in C++. It does the same job as ffuf and feroxbuster: take a wordlist, throw it at a URL, tell you what exists. It does that job with a lot less CPU, and against real nginx and Apache servers over the internet it was 10 to 20 times faster in our tests, because it sends many requests per round trip instead of one.
 
-There are two parts:
+There are two parts, and a release contains both:
 
-- `ffig`, the command-line engine. This is the part that works today and the part this README is mostly about.
-- `ffigui`, a Tauri/React app in `frontend/` that drives the engine and draws the discovered site as a tree while the scan runs. It is still in development; `frontend/README.md` has the build steps.
+- `ffig`, the command-line engine. This README is mostly about this part.
+- `ffigui`, a Tauri/React app in `frontend/` that drives the engine and draws the discovered site as a tree while the scan runs. `frontend/README.md` has more about it.
+
+## Installing
+
+Take the archive for your distribution from the [latest release](https://github.com/phdgamer0/FFIG/releases/latest), all for x86-64:
+
+| Distribution | Archive |
+|---|---|
+| Kali | `ffig-kali-x86_64.tar.gz` |
+| Debian 12, 13 | `ffig-debian-12-x86_64.tar.gz`, `ffig-debian-13-x86_64.tar.gz` |
+| Ubuntu 22.04, 24.04, 26.04 (and Mint based on them) | `ffig-ubuntu-22.04-x86_64.tar.gz`, ... |
+| Fedora 44, 45 | `ffig-fedora-44-x86_64.tar.gz`, `ffig-fedora-45-x86_64.tar.gz` |
+| openSUSE Tumbleweed | `ffig-opensuse-tumbleweed-x86_64.tar.gz` |
+| Arch | `ffig-arch-x86_64.tar.gz` |
+
+```
+tar -xzf ffig-kali-x86_64.tar.gz
+./ffig/install.sh          # for you, in ~/.local
+sudo ./ffig/install.sh     # or for everyone, in /usr/local
+```
+
+The installer names any package that is missing. After that:
+
+```
+ffig --update              # install the latest release over this one
+ffig --uninstall           # remove ffig and ffigui, keep the app's settings
+ffig --purge               # remove the settings as well
+```
+
+The desktop app looks for a new version each time it starts and installs it; "Update automatically" in its Help menu turns that off, and "Uninstall" is there too. Releases are signed, and nothing is installed unless the signature and checksum match. A system-wide copy is updated and removed with `sudo ffig --update` and so on. Updating needs `curl` and `tar`.
 
 ## Why another fuzzer
 
@@ -147,7 +176,7 @@ make
 
 The binary ends up at `build/ffig`. It is tuned for the CPU it was built on; `make NATIVE=OFF` gives one that runs on others too.
 
-`make package` builds the engine and the desktop app and puts a `.deb`, an `.rpm` and a `.tar.gz` with both into `dist/`. The packages need libraries at least as new as those of the machine they were built on. Pushing a tag such as `v0.2.0` makes GitHub build them on Ubuntu 24.04 and attach them to a draft release.
+`make package` packs the engine and the desktop app into an archive with the installer, for the distribution it runs on. CI builds and tests one on every distribution in the table above, and pushing a tag such as `V1.0.0` publishes them as a release.
 
 For a distribution package, `cmake -DFFIG_SYSTEM_DEPS=ON` uses the installed mimalloc and unordered_dense and downloads nothing, and `cmake --install` puts the engine in place.
 
@@ -211,6 +240,7 @@ ffig -u http://127.0.0.1:8001/FUZZ -w words.txt -C 127.0.0.1:8002 -C 127.0.0.1:8
 | `-K, --reset` | Shell command that restarts a target that has stopped answering |
 | `-G, --triage` | Directory for scripts that reproduce crashes and server errors |
 | `-o, --report` | Write an HTML report |
+| `--version`, `--update`, `--uninstall`, `--purge` | See [Installing](#installing) |
 | `-l, --live` | Print one JSON event per line (hits, progress, log) instead of text, for the desktop app |
 
 A few things worth knowing. Ctrl-C ends a scan early and still prints what was found. The exit code is 1 if the target never answered and 130 after Ctrl-C. Spaces, `#`, control characters and non-ASCII bytes are percent-encoded in the path; everything else in a word is sent as written, and headers and bodies are never touched. When a keyword is only in a header or the body, hits show the word after the path, as in `/ [admin]`. If a body is still arriving when the timeout is up, the hit is reported with the size the server announced, or with what had arrived if it announced none. Sizes are header plus body bytes on HTTP/1.1 and body bytes only on HTTP/2, because HTTP/2 headers are compressed and have no meaningful size. And when a directory turns out to have an index listing, FFIG reads the links out of it and skips brute-forcing that directory.
@@ -253,6 +283,7 @@ Please read [SECURITY.md](SECURITY.md) before pointing this at anything. The sho
 
 ```
 python3 tests/test_engine.py
+python3 tests/test_install.py dist/ffig-arch-x86_64.tar.gz --app
 ```
 
 These run the built `ffig` against small servers on localhost and need only Python. The HTTP/2 tests also need `nginx` and are skipped without it. CI runs them on every pull request, once more with AddressSanitizer and UndefinedBehaviorSanitizer (`cmake -DFFIG_SANITIZE=ON`).

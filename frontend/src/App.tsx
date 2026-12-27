@@ -379,8 +379,11 @@ export default function App() {
   const [selected, setSelected] = useState<TNode | null>(null);
   const [search, setSearch] = useState('');
   const [hidden, setHidden] = useState<Set<StatusClass>>(new Set());
-  const [notice, setNotice] = useState<{ kind: 'error' | 'info'; text: string } | null>(null);
-  const [modal, setModal] = useState<'about' | 'keys' | null>(null);
+  // An 'info' goes away by itself, the others wait to be closed.
+  const [notice, setNotice] = useState<{ kind: 'error' | 'info' | 'update'; text: string } | null>(null);
+  const [modal, setModal] = useState<'about' | 'keys' | 'uninstall' | null>(null);
+  const [autoUpdate, setAutoUpdate] = useState(() => localStorage.getItem('ffig.autoUpdate') !== 'off');
+  const [forget, setForget] = useState(false);
   const stopped = useRef(false);
   // Kept out of the settings, which are stored on disk.
   const [password, setPassword] = useState('');
@@ -403,9 +406,10 @@ export default function App() {
   useEffect(() => saveJson('ffig.sections', open), [open]);
   useEffect(() => saveJson('ffig.widths', widths), [widths]);
   useEffect(() => localStorage.setItem('ffig.theme', themeKey), [themeKey]);
+  useEffect(() => localStorage.setItem('ffig.autoUpdate', autoUpdate ? 'on' : 'off'), [autoUpdate]);
 
   useEffect(() => {
-    if (!notice || notice.kind === 'error') return;
+    if (notice?.kind !== 'info') return;
     const id = setTimeout(() => setNotice(null), 2500);
     return () => clearTimeout(id);
   }, [notice]);
@@ -454,11 +458,36 @@ export default function App() {
     invoke('stop_fuzzer').catch((e) => setNotice({ kind: 'error', text: String(e) }));
   }, []);
 
+  // Asked for by the user, it also tells when there is nothing new or it failed.
+  const update = useCallback(async (asked: boolean) => {
+    if (asked) setNotice({ kind: 'info', text: 'Looking for a new version…' });
+    try {
+      const result = await invoke<string>('update_app');
+      if (result.startsWith('Updated')) setNotice({ kind: 'update', text: `${result}. Restart the app to use it.` });
+      else if (asked) setNotice({ kind: 'info', text: result });
+    } catch (e) {
+      if (asked) setNotice({ kind: 'error', text: String(e) });
+    }
+  }, []);
+
+  const uninstall = async () => {
+    try {
+      await invoke('uninstall_app', { settingsToo: forget });
+    } catch (e) {
+      setModal(null);
+      setNotice({ kind: 'error', text: String(e) });
+    }
+  };
+
   // Test hook, see autorun_config in src-tauri/src/lib.rs.
   useEffect(() => {
     invoke<string | null>('autorun_config').then(async (raw) => {
-      if (!raw) return;
+      if (!raw) {
+        if (autoUpdate) update(false);
+        return;
+      }
       const a = JSON.parse(raw);
+      if (a.uninstall) return invoke('uninstall_app', { settingsToo: true });
       const s: Settings = {
         ...DEFAULTS, ...a.settings,
         url: a.url,
@@ -639,6 +668,9 @@ export default function App() {
       items: [
         { name: 'Documentation', onClick: () => { openBrowser(REPO_URL).catch(() => {}); } },
         { name: 'Keyboard shortcuts', onClick: () => setModal('keys') },
+        { name: 'Check for updates', onClick: () => update(true) },
+        { name: `${autoUpdate ? '✓' : ' '} Update automatically`, onClick: () => setAutoUpdate((v) => !v) },
+        { name: 'Uninstall…', onClick: () => setModal('uninstall') },
         { name: 'About ffigui', onClick: () => setModal('about') },
       ],
     },
@@ -877,7 +909,16 @@ export default function App() {
       {modal && (
         <div className="modal-backdrop" onClick={() => setModal(null)}>
           <div className="modal" onClick={(e) => e.stopPropagation()}>
-            {modal === 'about' ? (
+            {modal === 'uninstall' ? (
+              <>
+                <h2>Uninstall</h2>
+                <p>This removes ffigui and the <code>ffig</code> command from this computer and closes the window. Reports and reproducers you saved stay.</p>
+                <Check label="Delete my settings as well" checked={forget} onChange={setForget} />
+                <button className="btn" disabled={running} onClick={uninstall}>
+                  {running ? 'Stop the scan first' : 'Uninstall'}
+                </button>
+              </>
+            ) : modal === 'about' ? (
               <>
                 <h2>ffigui</h2>
                 <p>A fast web content fuzzer. This window is a front end for <code>ffig</code>, which does the work.</p>

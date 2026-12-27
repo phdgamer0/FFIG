@@ -3,6 +3,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
@@ -150,9 +151,65 @@ fn stop_fuzzer(running: State<'_, Running>) {
     running.stop();
 }
 
+/// Runs an engine command such as --update and returns what it printed.
+fn run_engine(arg: &str) -> Result<String, String> {
+    let out = Command::new(core_path())
+        .arg(arg)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    if out.status.success() {
+        Ok(text(&out.stdout))
+    } else {
+        Err(text(&out.stderr))
+    }
+}
+
+/// Installs the latest release, if there is a newer one. This window keeps
+/// running the old version until it is started again.
+#[tauri::command]
+async fn update_app() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| run_engine("--update"))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Set when the saved settings have to go as well. The webview writes them
+/// until the very end, so they are deleted after it has closed.
+#[derive(Default)]
+struct ForgetSettings(AtomicBool);
+
+#[tauri::command]
+async fn uninstall_app(app: tauri::AppHandle, settings_too: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| run_engine("--uninstall"))
+        .await
+        .map_err(|e| e.to_string())??;
+    app.state::<ForgetSettings>()
+        .0
+        .store(settings_too, Ordering::Relaxed);
+    app.exit(0);
+    Ok(())
+}
+
+fn forget_settings(app: &tauri::AppHandle) {
+    let path = app.path();
+    for dir in [
+        path.app_data_dir(),
+        path.app_config_dir(),
+        path.app_cache_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// Test hook: when FFIG_AUTORUN holds a JSON config, the UI starts that scan
-/// on launch and calls `autorun_report` once the results are on screen. Used
-/// by benchmarks/app_memory.py; unset in normal use.
+/// on launch and calls `autorun_report` once the results are on screen, or
+/// uninstalls itself if it holds {"uninstall": true}. Used by
+/// benchmarks/app_memory.py and tests/test_install.py; unset in normal use.
 #[tauri::command]
 fn autorun_config() -> Option<String> {
     std::env::var("FFIG_AUTORUN").ok()
@@ -189,6 +246,7 @@ pub fn run() {
     save_memory();
     tauri::Builder::default()
         .manage(Running::default())
+        .manage(ForgetSettings::default())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
             if cfg!(debug_assertions) {
@@ -203,6 +261,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             run_fuzzer,
             stop_fuzzer,
+            update_app,
+            uninstall_app,
             autorun_config,
             autorun_report
         ])
@@ -214,6 +274,9 @@ pub fn run() {
             // Closing the window must not leave a scan running in the background.
             if let RunEvent::Exit = event {
                 app.state::<Running>().kill();
+                if app.state::<ForgetSettings>().0.load(Ordering::Relaxed) {
+                    forget_settings(app);
+                }
             }
         });
 }

@@ -43,6 +43,8 @@ Some of what FFIG does is deliberate but would be a bug in a browser.
 
 **Secrets can end up in files.** Reproducers (`-G`) contain the requests as they were sent, session cookies included, and are readable by you alone. The report (`-o`) leaves out passwords and shows headers and bodies only if they contain a keyword, but paths and URLs are written as they are. A password given as `-U name:password` is visible to other users of the machine in the process list; put it in `FFIG_PASSWORD` instead, as the desktop app does.
 
+**Updates come from GitHub and are signed.** `ffig --update`, which the desktop app runs when it starts unless that is turned off, downloads the latest release over HTTPS. It installs nothing unless the release information carries a valid Ed25519 signature for the key built into `ffig`, the archive matches the signed SHA-256, and the version is newer than the installed one. The request tells GitHub your address and nothing about your scans.
+
 **The reset command (`-K`) runs in a shell as you.** Nothing from the target ends up in it.
 
 **The key in `benchmarks/benchmark_functions/` is public.** `cert.pem` and `key.pem` exist so the local benchmark servers can speak HTTPS. The private key is in a public repository. Never use that pair for anything else.
