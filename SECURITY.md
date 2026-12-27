@@ -41,6 +41,10 @@ Some of what FFIG does is deliberate but would be a bug in a browser.
 
 **Failed requests are dropped, and counted.** A request that fails four times is abandoned. The command line prints how many were lost when the scan ends, and the desktop app shows the count in its status bar. If that number is not zero, the result set is incomplete.
 
+**Secrets can end up in files.** Reproducers (`-G`) contain the requests as they were sent, session cookies included, and are readable by you alone. The report (`-o`) leaves out passwords and shows headers and bodies only if they contain a keyword, but paths and URLs are written as they are. A password given as `-U name:password` is visible to other users of the machine in the process list; put it in `FFIG_PASSWORD` instead, as the desktop app does.
+
+**The reset command (`-K`) runs in a shell as you.** Nothing from the target ends up in it.
+
 **The key in `benchmarks/benchmark_functions/` is public.** `cert.pem` and `key.pem` exist so the local benchmark servers can speak HTTPS. The private key is in a public repository. Never use that pair for anything else.
 
 **The benchmark servers bind to localhost.** `fast_server` has an `-addr` flag for running it on another machine. It has no authentication and one route that returns 100 KB to anyone who asks, so do not leave it running on a public address.
