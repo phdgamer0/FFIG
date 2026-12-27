@@ -151,9 +151,8 @@ private:
       slot.redirects = 0;
       slot.retries = 0;
       parent_->resolve_job(idx, words_.data(), prefix_);
-      slot.path.clear();
-      parent_->expand(parent_->path_tmpl_c_, slot.path, words_.data(),
-                      prefix_);
+      slot.path.assign(prefix_);
+      parent_->expand(parent_->path_tmpl_c_, slot.path, words_.data());
     }
   }
 
@@ -242,11 +241,10 @@ private:
       const Slot &slot = slots_[i];
       parent_->resolve_job(slot.job, words_.data(), prefix_);
       request_buf_.append(parent_->head_prefix_).append(slot.path);
-      parent_->expand(parent_->tail_tmpl_, request_buf_, words_.data(),
-                      prefix_);
+      parent_->expand(parent_->tail_tmpl_, request_buf_, words_.data());
 
       body_buf_.clear();
-      parent_->expand(parent_->body_tmpl_, body_buf_, words_.data(), prefix_);
+      parent_->expand(parent_->body_tmpl_, body_buf_, words_.data());
       if (!body_buf_.empty()) {
         char clen[32];
         int clen_len = snprintf(clen, sizeof(clen),
@@ -692,7 +690,6 @@ void Fuzzer::load_and_prepare() {
                                " (use clusterbomb, pitchfork or sniper)");
     }
   }
-  wave_prefixes_.assign(1, std::string());
   total_jobs_ = template_count_;
 
   head_prefix_ = config_.method + " ";
@@ -716,6 +713,18 @@ void Fuzzer::load_and_prepare() {
     tail += hdr + "\r\n";
 
   path_tmpl_c_ = compile_template(path_template_);
+  if (path_tmpl_c_.segs.front().kw >= 0) {
+    // Split "/api/FUZZ" into the directory being scanned and the rest, so
+    // recursion can put another directory in its place.
+    std::string &lit = path_tmpl_c_.segs.front().lit;
+    size_t slash = lit.rfind('/', lit.find('?'));
+    if (slash != std::string::npos) {
+      root_dir_ = lit.substr(0, slash + 1);
+      lit.erase(0, slash + 1);
+    }
+  }
+  wave_prefixes_.assign(1, root_dir_);
+  seen_dirs_.insert(root_dir_);
   tail_tmpl_ = compile_template(tail);
 
   for (const auto &hdr : config_.headers)
@@ -767,19 +776,16 @@ Fuzzer::Template Fuzzer::compile_template(const std::string &text) const {
 }
 
 void Fuzzer::expand(const Template &t, std::string &out,
-                    const std::string_view *words,
-                    std::string_view prefix) const {
+                    const std::string_view *words) const {
   for (const auto &seg : t.segs) {
     out.append(seg.lit);
     if (seg.kw < 0)
       continue;
     std::string_view w = words[seg.kw];
-    if (w.data() != nullptr) {
-      out.append(prefix);
+    if (w.data() != nullptr)
       out.append(w);
-    } else {
+    else
       out.append(wordlists_[seg.kw].keyword); // not this job's keyword
-    }
   }
 }
 
@@ -867,7 +873,7 @@ void Fuzzer::execute_fuzzing() {
   } live_guard{this, live_stop, reporter};
 
   bool skip_root = false;
-  run_auto_filter_sync("", skip_root);
+  run_auto_filter_sync(root_dir_, skip_root);
   if (skip_root)
     return;
 
@@ -937,10 +943,11 @@ void Fuzzer::execute_fuzzing() {
     }
 
     for (std::string &base_dir : next_dirs) {
-      if (!base_dir.empty() && base_dir[0] == '/')
-        base_dir = base_dir.substr(1);
-      if (!base_dir.empty() && base_dir.back() != '/')
+      if (base_dir.empty() || base_dir.back() != '/')
         base_dir += "/";
+      // Followed redirects can lead many words, in every wave, to one place.
+      if (!seen_dirs_.insert(base_dir).second)
+        continue;
 
       bool skip_directory = false;
 
@@ -1031,9 +1038,12 @@ void Fuzzer::register_hit(const std::string &raw_path, int status, size_t size,
   hit_count_.fetch_add(1, std::memory_order_relaxed);
 
   if (config_.recursion && path_has_keyword_ &&
+      raw_path.find('?') == std::string::npos &&
       (status == 301 || status == 302 || status == 403)) {
-    int current_depth = std::count(raw_path.begin(), raw_path.end(), '/');
-    if (current_depth <= config_.recursion_depth) {
+    // Counted from the directory the scan started in.
+    auto depth = std::count(raw_path.begin(), raw_path.end(), '/') -
+                 std::count(root_dir_.begin(), root_dir_.end(), '/') + 1;
+    if (depth <= config_.recursion_depth) {
       std::lock_guard<std::mutex> lock(queue_mutex);
       discovered_dirs.push_back(raw_path);
     }
@@ -1325,10 +1335,10 @@ Fuzzer::probe(const std::string &path, const std::vector<std::string_view> &word
   // differs (a missing cookie, another Connection header) can change the
   // response and with it the size the filter learns.
   std::string req = head_prefix_ + path;
-  expand(tail_tmpl_, req, words.data(), {});
+  expand(tail_tmpl_, req, words.data());
   std::string body;
   if (with_body)
-    expand(body_tmpl_, body, words.data(), {});
+    expand(body_tmpl_, body, words.data());
   if (!body.empty())
     req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
   req += "\r\n" + body;
@@ -1357,10 +1367,10 @@ void Fuzzer::run_auto_filter_sync(const std::string &base_dir,
   // A directory index already lists what brute force would look for. That only
   // helps when it is paths that are being fuzzed.
   if (path_has_keyword_) {
-    auto res = probe("/" + base_dir, junk, false);
+    auto res = probe(base_dir, junk, false);
     if (res && (res->body.find("Index of /") != std::string::npos ||
                 res->body.find("<title>Index of") != std::string::npos)) {
-      notice("Directory listing at /" + base_dir +
+      notice("Directory listing at " + base_dir +
              ": took its links, skipped fuzzing it");
       skip_directory = true;
       take_listing_links(base_dir, res->body);
@@ -1368,16 +1378,16 @@ void Fuzzer::run_auto_filter_sync(const std::string &base_dir,
     }
   }
 
-  std::string path;
-  expand(path_tmpl_c_, path, junk.data(), base_dir);
+  std::string path = base_dir;
+  expand(path_tmpl_c_, path, junk.data());
   auto res = probe(path, junk, true);
   if (!res) {
-    notice("Auto-filter: no usable answer from /" + base_dir + " within " +
+    notice("Auto-filter: no usable answer for " + path + " within " +
            std::to_string(config_.timeout) + " s, continuing without a filter");
     return;
   }
   if (dynamic_filters_.insert(filter_key(res->status, res->size)).second) {
-    notice("Auto-filter: /" + base_dir + " answers unknown words with " +
+    notice("Auto-filter: " + path + " answered " +
            std::to_string(res->status) + " (" + std::to_string(res->size) +
            " bytes); hiding responses like that. Turn off with --dont-filter");
   }
@@ -1397,7 +1407,7 @@ void Fuzzer::take_listing_links(const std::string &base_dir,
         link == "./")
       continue;
 
-    std::string full_path = "/" + base_dir + link;
+    std::string full_path = base_dir + link;
     bool is_dir = full_path.back() == '/';
     if (is_dir)
       full_path.pop_back();

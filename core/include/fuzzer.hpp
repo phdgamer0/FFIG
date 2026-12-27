@@ -234,10 +234,16 @@ private:
   size_t total_jobs_ = 0; // template_count_ * wave_prefixes_.size()
 
 private:
-  std::vector<std::string> wave_prefixes_; // directory prefixes of this wave
+  std::vector<std::string> wave_prefixes_; // directories of this wave
 
 private:
-  Template path_tmpl_c_;
+  std::string root_dir_; // directory the scan starts in, "/api/" for /api/FUZZ
+
+private:
+  ankerl::unordered_dense::set<std::string> seen_dirs_; // scanned or queued
+
+private:
+  Template path_tmpl_c_; // what follows the directory in the path
 
 private:
   Template tail_tmpl_; // " HTTP/1.1\r\nHost: ...\r\n" + user headers
@@ -376,11 +382,11 @@ public:
 public:
   /*
    *@brief "Appends a template to out with the job's words substituted."
-   *@params "t (Template), out (string&), words, prefix"
+   *@params "t (Template), out (string&), words"
    *@returns "void"
    */
   void expand(const Template &t, std::string &out,
-              const std::string_view *words, std::string_view prefix) const;
+              const std::string_view *words) const;
 
 public:
   /*
@@ -447,7 +453,7 @@ private:
 private:
   /*
    *@brief "Synchronously filters junk responses and directory listings."
-   *@params "base_dir (const string&), skip_directory (bool&)"
+   *@params "base_dir (const string&) with both slashes, skip_directory (bool&)"
    *@paragraph "Issues a synchronous baseline request for a directory to
    * establish auto-filtering variables before fuzzing begins."
    *@returns "void"

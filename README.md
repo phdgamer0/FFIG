@@ -188,7 +188,7 @@ ffig -u https://target.example/ -w names.txt -H "Host: FUZZ.target.example"
 | `-f, --filter-code` | Status codes to hide |
 | `-S, --match-size` / `-F, --filter-size` | Report or hide by response size |
 | `-A, --dont-filter` | Turn off the automatic "this is what a 404 looks like here" filter |
-| `-R, --recursion` / `-D, --recursion-depth` | Fuzz inside discovered directories |
+| `-R, --recursion` / `-D, --recursion-depth` | Fuzz inside discovered directories; the depth counts from the directory in the URL, and its default of 0 means no recursion |
 | `-r, --redirect` | Follow redirects (same host only) |
 | `-M, --mutator` | Transform each word before sending (`base64`, or a hash: `md5`, `sha256`, ...) |
 | `-x, --proxy` | HTTP proxy |

@@ -299,8 +299,8 @@ private:
     slot.redirects = 0;
     slot.retries = 0;
     parent_->resolve_job(idx, words_.data(), prefix_);
-    slot.path.clear();
-    parent_->expand(parent_->path_tmpl_c_, slot.path, words_.data(), prefix_);
+    slot.path.assign(prefix_);
+    parent_->expand(parent_->path_tmpl_c_, slot.path, words_.data());
     return true;
   }
 
@@ -338,15 +338,14 @@ private:
     nv_.push_back(make_nv(":method", parent_->config_.method));
     nv_.push_back(make_nv(":scheme", kIsTls ? "https" : "http"));
     authority_scratch_.clear();
-    parent_->expand(parent_->h2_authority_, authority_scratch_, words_.data(),
-                    prefix_);
+    parent_->expand(parent_->h2_authority_, authority_scratch_, words_.data());
     nv_.push_back(make_nv(":authority", authority_scratch_));
     nv_.push_back(make_nv(":path", slot.path));
 
     for (size_t h = 0; h < header_scratch_.size(); ++h) {
       std::string &line = header_scratch_[h];
       line.clear();
-      parent_->expand(parent_->header_tmpls_[h], line, words_.data(), prefix_);
+      parent_->expand(parent_->header_tmpls_[h], line, words_.data());
       size_t colon = line.find(':');
       if (colon == std::string::npos || colon == 0)
         continue;
@@ -363,7 +362,7 @@ private:
     }
 
     slot.body.clear();
-    parent_->expand(parent_->body_tmpl_, slot.body, words_.data(), prefix_);
+    parent_->expand(parent_->body_tmpl_, slot.body, words_.data());
     slot.body_off = 0;
     char clen[24];
     nghttp2_data_provider2 provider{};

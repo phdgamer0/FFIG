@@ -133,6 +133,26 @@ class Handler(socketserver.StreamRequestHandler):
             return self.drip(b"X-Pad: x\r\n")
         return self.reply(404, b"not found")
 
+    TREE = {
+        "": 200, "api": 301, "api/": 200, "api/v1": 301, "api/v1/": 200,
+        "api/v1/users": 200, "api/v1/deep": 301, "api/v1/deep/users": 200,
+        "pre-api": 301, "pre-api/pre-users": 200,
+    }
+
+    def do_tree(self, word, h, hosts, body):
+        return self.reply(self.TREE.get(word, 404), b"tree page")
+
+    def do_loop(self, word, h, hosts, body):
+        if word == "private":
+            return self.reply(403, b"no")
+        return self.reply(302, b"", extra=b"Location: /loop/private\r\n")
+
+    def do_listing(self, word, h, hosts, body):
+        if word == "":
+            return self.reply(200, b'<title>Index of /listing/</title><a href="../">'
+                                   b'</a><a href="notes.txt">n</a>')
+        return self.reply(404, b"not found")
+
 
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
@@ -276,6 +296,43 @@ class Requests(EngineTest):
             with self.subTest(depth=depth):
                 res = self.scan(f"{self.base}/none/FUZZ", words, "-A", "-c", "404", "-p", depth)
                 self.assertEqual(len(res.hits), len(words))
+
+
+class Recursion(EngineTest):
+    WORDS = ["api", "v1", "deep", "users"]
+
+    def paths(self):
+        return {path for _, path, _, _ in self.http.log}
+
+    def test_url_with_a_subdirectory(self):
+        res = self.scan(f"{self.base}/tree/api/FUZZ", self.WORDS, "-R", "-D", "3")
+        self.assertEqual(set(res.hits), {
+            "/tree/api/v1", "/tree/api/v1/users", "/tree/api/v1/deep",
+            "/tree/api/v1/deep/users"})
+        self.assertFalse([p for p in self.paths() if p.startswith("/tree/api/tree")])
+
+    def test_depth_counts_from_the_start_directory(self):
+        res = self.scan(f"{self.base}/tree/api/FUZZ", self.WORDS, "-R", "-D", "1")
+        self.assertEqual(set(res.hits), {
+            "/tree/api/v1", "/tree/api/v1/users", "/tree/api/v1/deep"})
+
+    def test_text_before_the_keyword(self):
+        res = self.scan(f"{self.base}/tree/pre-FUZZ", self.WORDS, "-R", "-D", "1")
+        self.assertEqual(set(res.hits), {"/tree/pre-api", "/tree/pre-api/pre-users"})
+
+    def test_words_in_headers_stay_as_they_are(self):
+        self.scan(f"{self.base}/tree/api/FUZZ", self.WORDS, "-R", "-D", "1", "-A",
+                  "-H", "X-Word: FUZZ")
+        sent = {v for _, _, headers, _ in self.http.log for n, v in headers if n == "x-word"}
+        self.assertEqual(sent, set(self.WORDS))
+
+    def test_redirects_to_one_place_do_not_loop(self):
+        res = self.scan(f"{self.base}/loop/FUZZ", self.WORDS, "-R", "-D", "2", "-r", "-A")
+        self.assertIn("/loop/private", res.hits)
+
+    def test_listing_is_read_from_the_scanned_directory(self):
+        res = self.scan(f"{self.base}/listing/FUZZ", self.WORDS)
+        self.assertEqual(set(res.hits), {"/listing/notes.txt"})
 
 
 class Timeouts(EngineTest):
