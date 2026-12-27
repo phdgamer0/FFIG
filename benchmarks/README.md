@@ -3,7 +3,7 @@
 The numbers in the top-level README come from `run_matrix.py`. The latest full output is in [results.md](results.md).
 
 ```
-make                                        # from the repo root; builds build/ffig_core
+make                                        # from the repo root; builds build/ffig
 python3 benchmarks/run_matrix.py --runs 3   # slow: 1M-word runs, three times each
 python3 benchmarks/run_matrix.py --only lat,lattls --out /tmp/remote.md
 ```

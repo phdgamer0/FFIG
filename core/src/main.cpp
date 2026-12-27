@@ -72,7 +72,7 @@
 //   {"t":"done","done":20000,"total":20000,"hits":3,"dropped":0}
 
 void print_usage() {
-  std::cerr << "Usage: ffig_core -u <url> -w <wordlist:KEYWORD> [options]\n";
+  std::cerr << "Usage: ffig -u <url> -w <wordlist:KEYWORD> [options]\n";
   exit(1);
 }
 

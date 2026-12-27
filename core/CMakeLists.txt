@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(FFIG_Core C CXX)
+project(ffig C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(POLICY CMP0167)
@@ -43,9 +43,9 @@ set(SOURCES
     src/fuzzer.cpp
     src/picohttpparser.c
 )
-add_executable(ffig_core ${SOURCES})
+add_executable(ffig ${SOURCES})
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-  target_compile_options(ffig_core PRIVATE 
+  target_compile_options(ffig PRIVATE 
       -O3
       -march=native 
       -Wall 
@@ -53,9 +53,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang
   )
 endif()
 if(lto_supported)
-    set_target_properties(ffig_core PROPERTIES INTERPROCEDURAL_OPTIMIZATION TRUE)
+    set_target_properties(ffig PROPERTIES INTERPROCEDURAL_OPTIMIZATION TRUE)
 endif()
-target_link_libraries(ffig_core 
+target_link_libraries(ffig 
     PRIVATE 
     Boost::headers
     OpenSSL::SSL
@@ -65,6 +65,6 @@ target_link_libraries(ffig_core
     mimalloc
     unordered_dense::unordered_dense
 )
-set_target_properties(ffig_core PROPERTIES
+set_target_properties(ffig PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../build"
 )

@@ -4,7 +4,7 @@
 Builds the helper servers, generates the wordlists, starts everything on
 localhost, runs every tool on every benchmark and prints Markdown tables.
 
-    make                       # build/ffig_core must exist
+    make                       # build/ffig must exist
     python3 benchmarks/run_matrix.py [--runs 3] [--only raw,go,...] [--out results.md]
 
 Needs: go, g++, ffuf and feroxbuster on PATH. Nothing here needs root.
@@ -23,7 +23,7 @@ import argparse, json, os, random, re, shutil, socket, statistics, string, subpr
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 BIN = os.path.join(HERE, "bin")  # ignored by git
-FFIG = os.path.join(ROOT, "build", "ffig_core")
+FFIG = os.path.join(ROOT, "build", "ffig")
 CERT = os.path.join(HERE, "benchmark_functions", "cert.pem")
 KEY = os.path.join(HERE, "benchmark_functions", "key.pem")
 W1M, W20K, EDGE = (os.path.join(BIN, n) for n in ("words1m.txt", "words20k.txt", "edge.txt"))

@@ -20,7 +20,7 @@ import argparse, collections, json, os, subprocess, sys, tempfile, threading, ti
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.join(ROOT, "benchmarks", "bin")
-APP = os.path.join(ROOT, "frontend", "src-tauri", "target", "release", "app")
+APP = os.path.join(ROOT, "frontend", "src-tauri", "target", "release", "ffigui")
 
 
 def descendants(root):
@@ -47,7 +47,7 @@ def pss_mb(root):
     for pid in descendants(root):
         try:
             comm = open(f"/proc/{pid}/comm").read().strip()
-            if comm == "ffig_core":
+            if comm == "ffig":
                 continue
             for line in open(f"/proc/{pid}/smaps_rollup"):
                 if line.startswith("Pss:"):

@@ -3,7 +3,6 @@ build/
 bin/
 obj/
 .cache/
-ffig_core
 *.o
 *.out
 *.obj

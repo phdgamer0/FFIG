@@ -23,7 +23,7 @@ impl Running {
 const FLUSH_EVERY: Duration = Duration::from_millis(50);
 const FLUSH_BYTES: usize = 256 * 1024;
 
-/// Finds `ffig_core`: an explicit override, then next to this executable,
+/// Finds `ffig`: an explicit override, then next to this executable,
 /// then a `build/` directory above it (the layout of a source checkout), and
 /// finally whatever is on PATH.
 fn core_path() -> PathBuf {
@@ -35,9 +35,9 @@ fn core_path() -> PathBuf {
         let mut first = true;
         while let Some(d) = dir {
             let candidate = if first {
-                d.join("ffig_core")
+                d.join("ffig")
             } else {
-                d.join("build").join("ffig_core")
+                d.join("build").join("ffig")
             };
             if candidate.is_file() {
                 return candidate;
@@ -46,7 +46,7 @@ fn core_path() -> PathBuf {
             dir = d.parent().map(|p| p.to_path_buf());
         }
     }
-    PathBuf::from("ffig_core")
+    PathBuf::from("ffig")
 }
 
 #[tauri::command]

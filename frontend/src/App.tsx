@@ -353,7 +353,7 @@ export default function App() {
     stopped.current = false;
     const args = buildArgs(s);
     store.begin();
-    store.log(`$ ffig_core ${args.map(shellQuote).join(' ')}`);
+    store.log(`$ ffig ${args.map(shellQuote).join(' ')}`);
     try {
       const code = await invoke<number>('run_fuzzer', { args });
       if (stopped.current) store.finish('stopped');
@@ -548,7 +548,7 @@ export default function App() {
       items: [
         { name: 'Documentation', onClick: () => { openBrowser(REPO_URL).catch(() => {}); } },
         { name: 'Keyboard shortcuts', onClick: () => setModal('keys') },
-        { name: 'About FFIG', onClick: () => setModal('about') },
+        { name: 'About ffigui', onClick: () => setModal('about') },
       ],
     },
   ];
@@ -766,8 +766,8 @@ export default function App() {
           <div className="modal" onClick={(e) => e.stopPropagation()}>
             {modal === 'about' ? (
               <>
-                <h2>FFIG</h2>
-                <p>A fast web content fuzzer. This window is a front end for <code>ffig_core</code>, which does the work.</p>
+                <h2>ffigui</h2>
+                <p>A fast web content fuzzer. This window is a front end for <code>ffig</code>, which does the work.</p>
                 <p className="dim">Only scan systems you own or have permission to test.</p>
               </>
             ) : (

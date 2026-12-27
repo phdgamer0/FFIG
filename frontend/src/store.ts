@@ -47,7 +47,7 @@ export function formatSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-// One line of the engine's live output (ffig_core -l).
+// One line of the engine's live output (ffig -l).
 type EngineEvent =
   | { t: 'hit'; path: string; status: number; size: number }
   | { t: 'prog' | 'done'; done: number; total: number; hits: number; dropped: number }

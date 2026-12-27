@@ -8,8 +8,8 @@ FFIG is a web content fuzzer written in C++. It does the same job as ffuf and fe
 
 There are two parts:
 
-- `ffig_core`, the command-line engine. This is the part that works today and the part this README is mostly about.
-- FFIG Desktop, a Tauri/React app in `frontend/` that drives the engine and draws the discovered site as a tree while the scan runs. It is still in development; `frontend/README.md` has the build steps.
+- `ffig`, the command-line engine. This is the part that works today and the part this README is mostly about.
+- `ffigui`, a Tauri/React app in `frontend/` that drives the engine and draws the discovered site as a tree while the scan runs. It is still in development; `frontend/README.md` has the build steps.
 
 ## Why another fuzzer
 
@@ -145,28 +145,28 @@ sudo apt install cmake g++ libboost-dev libssl-dev libnghttp2-dev pkg-config
 make
 ```
 
-The binary ends up at `build/ffig_core`.
+The binary ends up at `build/ffig`.
 
 ## Usage
 
 ```
-ffig_core -u https://target.example/FUZZ -w words.txt
+ffig -u https://target.example/FUZZ -w words.txt
 ```
 
 A few more realistic ones:
 
 ```
 # recursive, two levels deep, 60 connections
-ffig_core -u https://target.example/FUZZ -w words.txt -t 60 -R -D 2
+ffig -u https://target.example/FUZZ -w words.txt -t 60 -R -D 2
 
 # HTTP/2, 100 streams on each of 20 connections
-ffig_core -u https://target.example/FUZZ -w words.txt -t 20 --http2
+ffig -u https://target.example/FUZZ -w words.txt -t 20 --http2
 
 # HTTP/1.1 pipelining, 16 requests per round trip
-ffig_core -u http://target.example/FUZZ -w words.txt -p 16
+ffig -u http://target.example/FUZZ -w words.txt -p 16
 
 # two wordlists, every combination, with a header
-ffig_core -u https://target.example/USER/FILE -w users.txt:USER -w files.txt:FILE \
+ffig -u https://target.example/USER/FILE -w users.txt:USER -w files.txt:FILE \
           -H "X-Forwarded-For: 127.0.0.1"
 ```
 

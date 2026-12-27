@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "FFIG",
+  "productName": "ffigui",
   "version": "0.1.0",
   "identifier": "com.phdgamer0.ffig",
   "build": {
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "FFIG",
+        "title": "ffigui",
         "width": 800,
         "height": 600,
         "resizable": true,
