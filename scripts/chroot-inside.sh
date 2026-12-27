@@ -71,4 +71,5 @@ case $ID in
 esac
 
 as_tester 'FFIG_REQUIRE_NGINX=1 python3 tests/test_engine.py'
-as_tester "xvfb-run -a python3 tests/test_install.py dist/ffig-$TARGET-x86_64.tar.gz --app"
+# The default is 8 bits a pixel on openSUSE, and the webview draws nothing then.
+as_tester "xvfb-run -a -s '-screen 0 1280x1024x24' python3 tests/test_install.py dist/ffig-$TARGET-x86_64.tar.gz --app"
