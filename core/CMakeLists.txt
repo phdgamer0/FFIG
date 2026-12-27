@@ -19,6 +19,11 @@ include_directories(include)
 
 include(FetchContent)
 
+# AddressSanitizer + UndefinedBehaviorSanitizer build, used by CI. mimalloc is
+# left out of it because both want to replace malloc.
+option(FFIG_SANITIZE "Build with ASan and UBSan" OFF)
+
+if(NOT FFIG_SANITIZE)
 # Fetch mimalloc
 FetchContent_Declare(
     mimalloc
@@ -29,6 +34,7 @@ set(MI_BUILD_SHARED ON CACHE BOOL "Build shared library" FORCE)
 set(MI_BUILD_STATIC OFF CACHE BOOL "Build static library" FORCE)
 set(MI_BUILD_TESTS OFF CACHE BOOL "Build tests" FORCE)
 FetchContent_MakeAvailable(mimalloc)
+endif()
 
 # Fetch unordered_dense
 FetchContent_Declare(
@@ -62,9 +68,15 @@ target_link_libraries(ffig
     OpenSSL::Crypto
     Threads::Threads
     PkgConfig::NGHTTP2
-    mimalloc
     unordered_dense::unordered_dense
 )
+if(FFIG_SANITIZE)
+  target_compile_options(ffig PRIVATE -fsanitize=address,undefined
+      -fno-sanitize-recover=all -fno-omit-frame-pointer -g)
+  target_link_options(ffig PRIVATE -fsanitize=address,undefined)
+else()
+  target_link_libraries(ffig PRIVATE mimalloc)
+endif()
 set_target_properties(ffig PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../build"
 )

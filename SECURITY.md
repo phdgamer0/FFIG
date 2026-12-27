@@ -47,7 +47,7 @@ Some of what FFIG does is deliberate but would be a bug in a browser.
 
 ## How the engine is tested
 
-The networking code is checked by building `ffig` with AddressSanitizer and UndefinedBehaviorSanitizer and running it against the local test server's awkward routes: a 100 KB body, chunked encoding, a response with no length that ends at connection close, a server that closes after every response, and a server that stalls past the timeout. That is done for HTTP/1.1, pipelined HTTP/1.1 and HTTP/2, over both plain TCP and TLS.
+The networking code is checked by building `ffig` with AddressSanitizer and UndefinedBehaviorSanitizer and running it against the local test server's awkward routes: a 100 KB body, chunked encoding, a response with no length that ends at connection close, a server that closes after every response, a server that stalls past the timeout, and servers that trickle headers or a body without end. `tests/test_engine.py` holds these checks and CI runs them. That is done for HTTP/1.1, pipelined HTTP/1.1 and HTTP/2, over both plain TCP and TLS.
 
 This is not a fuzzing campaign against the parser, and it has not been tested against deliberately malformed HTTP/2 frames beyond what nghttp2 rejects on its own. Reports in that area are especially welcome.
 

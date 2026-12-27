@@ -1,5 +1,6 @@
 #include "fuzzer.hpp"
 #include "h2_session.hpp"
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -43,7 +44,8 @@ public:
   FuzzSessionImpl &operator=(const FuzzSessionImpl &) = delete;
 
   void start() {
-    last_activity_ = std::chrono::steady_clock::now();
+    phase_start_ = std::chrono::steady_clock::now();
+    body_timed_out_ = false;
     start_timeout_heartbeat();
     boost::asio::async_connect(
         lowest_layer(), parent_->resolved_endpoints_,
@@ -79,12 +81,16 @@ private:
   int resp_status_ = 0;
   size_t resp_size_ = 0; // header + raw body bytes seen so far
   size_t remaining_ = 0; // BodyMode::Length: body bytes still expected
+  bool body_timed_out_ = false; // gave up on the body, headers are usable
   phr_chunked_decoder decoder_{};
   std::string location_;
 
   std::string request_buf_;
   std::string body_buf_;
-  std::chrono::steady_clock::time_point last_activity_;
+  // Start of the current phase: connecting, waiting for a response head, or
+  // reading a body. Each phase gets config_.timeout seconds in total, so a
+  // server that trickles bytes can't hold a connection forever.
+  std::chrono::steady_clock::time_point phase_start_;
 
   void make_stream() {
     if constexpr (kIsTls) {
@@ -152,15 +158,16 @@ private:
   }
 
   void start_timeout_heartbeat() {
-    timer_.expires_after(std::chrono::seconds(parent_->config_.timeout));
+    timer_.expires_after(std::chrono::seconds(1));
     timer_.async_wait([this](const boost::system::error_code &ec) {
       if (ec)
         return;
       auto now = std::chrono::steady_clock::now();
-      if (now - last_activity_ >=
+      if (now - phase_start_ >=
           std::chrono::seconds(parent_->config_.timeout)) {
-        // Only close: the pending operation then fails and handle_error()
-        // rebuilds the connection.
+        // Only close: the pending operation then fails and on_read() or
+        // handle_error() rebuilds the connection.
+        body_timed_out_ = draining_;
         boost::system::error_code ignored;
         lowest_layer().close(ignored);
       } else {
@@ -251,7 +258,7 @@ private:
       }
     }
 
-    last_activity_ = std::chrono::steady_clock::now();
+    phase_start_ = std::chrono::steady_clock::now();
 
     size_t written = 0;
     if constexpr (!kIsTls) {
@@ -293,6 +300,16 @@ private:
 
   void on_read(const boost::system::error_code &ec, std::size_t n) {
     if (ec) {
+      if (draining_ && body_timed_out_) {
+        // Status and headers arrived but the body is endless or very slow.
+        // Report it with the size the server announced, or what came so far.
+        if (body_mode_ == BodyMode::Length)
+          resp_size_ += remaining_;
+        draining_ = false;
+        resp_close_ = true;
+        finish_response(); // reconnects
+        return;
+      }
       // A body with neither Content-Length nor chunking ends at EOF.
       if (draining_ && body_mode_ == BodyMode::UntilClose &&
           (ec == boost::asio::error::eof ||
@@ -304,7 +321,6 @@ private:
       handle_error();
       return;
     }
-    last_activity_ = std::chrono::steady_clock::now();
 
     if (draining_) {
       switch (consume_body(buffer_, n)) {
@@ -478,6 +494,8 @@ private:
     }
 
     if (!done) {
+      if (!draining_)
+        phase_start_ = std::chrono::steady_clock::now();
       draining_ = true;
       buffer_len_ = 0;
       return Step::NeedMore;
@@ -515,13 +533,14 @@ private:
       std::swap(slots_[head_], slots_[count_]);
       count_++;
     } else {
-      parent_->register_hit(slot.path, status, resp_size_);
+      parent_->register_hit(slot.path, status, resp_size_, slot.job);
     }
     head_++;
     responses_on_conn_++;
+    phase_start_ = std::chrono::steady_clock::now();
 
     if (resp_close_) {
-      if (head_ < sent_ && responses_on_conn_ <= 1) {
+      if (head_ < sent_ && responses_on_conn_ <= 1 && !body_timed_out_) {
         // Closed after a single response with more requests queued behind
         // it: this server doesn't do keep-alive, so pipelining only wastes
         // re-sends.
@@ -580,9 +599,18 @@ Fuzzer::Fuzzer(const Config &conf, const std::string &host,
 
 std::string Fuzzer::hash_payload(const std::string &input,
                                  const std::string &algo) {
+  if (algo == "base64") {
+    std::string out(4 * ((input.size() + 2) / 3) + 1, '\0'); // +1 for the NUL
+    int n = EVP_EncodeBlock(
+        reinterpret_cast<unsigned char *>(out.data()),
+        reinterpret_cast<const unsigned char *>(input.data()),
+        static_cast<int>(input.size()));
+    out.resize(n);
+    return out;
+  }
   const EVP_MD *md = EVP_get_digestbyname(algo.c_str());
   if (!md)
-    return input;
+    throw std::runtime_error("Unknown mutator: " + algo);
 
   EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
   unsigned char md_value[EVP_MAX_MD_SIZE];
@@ -604,9 +632,9 @@ std::string Fuzzer::hash_payload(const std::string &input,
 }
 
 void Fuzzer::load_and_prepare() {
-  const EVP_MD *md = config_.mutator.empty()
-                         ? nullptr
-                         : EVP_get_digestbyname(config_.mutator.c_str());
+  const bool mutate = !config_.mutator.empty();
+  if (mutate)
+    hash_payload("", config_.mutator); // throws if the name is unknown
 
   for (const auto &info : config_.wordlists) {
     std::ifstream file(info.path, std::ios::binary);
@@ -631,7 +659,10 @@ void Fuzzer::load_and_prepare() {
       p = line_end + 1;
     }
 
-    if (md) {
+    if (wl.words.empty())
+      throw std::runtime_error("Wordlist is empty: " + info.path);
+
+    if (mutate) {
       wl.mutated.reserve(wl.words.size());
       for (std::string_view w : wl.words)
         wl.mutated.push_back(hash_payload(std::string(w), config_.mutator));
@@ -656,6 +687,9 @@ void Fuzzer::load_and_prepare() {
       mode_ = Mode::Sniper;
       for (const auto &wl : wordlists_)
         template_count_ += wl.size();
+    } else {
+      throw std::runtime_error("Unknown mode: " + config_.mode +
+                               " (use clusterbomb, pitchfork or sniper)");
     }
   }
   wave_prefixes_.assign(1, std::string());
@@ -666,8 +700,18 @@ void Fuzzer::load_and_prepare() {
     head_prefix_ += (config_.is_https ? "https://" : "http://") + host_ + ":" +
                     port_;
   }
+  const bool default_port = port_ == (config_.is_https ? "443" : "80");
+  std::string authority = default_port ? host_ : host_ + ":" + port_;
+  std::string host_line = "Host: " + authority + "\r\n";
+  for (const auto &hdr : config_.headers) {
+    if (hdr.size() >= 5 && strncasecmp(hdr.c_str(), "Host:", 5) == 0) {
+      host_line.clear(); // the user's own Host header replaces ours
+      size_t start = hdr.find_first_not_of(" \t", 5);
+      authority = start == std::string::npos ? "" : hdr.substr(start);
+    }
+  }
   std::string tail =
-      " HTTP/1.1\r\nHost: " + host_ + "\r\nConnection: keep-alive\r\n";
+      " HTTP/1.1\r\n" + host_line + "Connection: keep-alive\r\n";
   for (const auto &hdr : config_.headers)
     tail += hdr + "\r\n";
 
@@ -676,11 +720,22 @@ void Fuzzer::load_and_prepare() {
 
   for (const auto &hdr : config_.headers)
     header_tmpls_.push_back(compile_template(hdr));
-  const bool default_port = port_ == (config_.is_https ? "443" : "80");
-  h2_authority_ = default_port ? host_ : host_ + ":" + port_;
+  h2_authority_ = compile_template(authority);
   if (config_.pipeline > 0)
     h2_streams_ = config_.pipeline;
   body_tmpl_ = compile_template(config_.post_data);
+
+  for (size_t k = 0; k < wordlists_.size(); ++k) {
+    const int kw = static_cast<int>(k);
+    if (path_tmpl_c_.uses(kw)) {
+      path_has_keyword_ = true;
+    } else if (tail_tmpl_.uses(kw) || body_tmpl_.uses(kw)) {
+      label_keywords_.push_back(k);
+    } else {
+      throw std::runtime_error("Keyword " + wordlists_[k].keyword +
+                               " does not appear in the URL, headers or data");
+    }
+  }
 }
 
 Fuzzer::Template Fuzzer::compile_template(const std::string &text) const {
@@ -932,25 +987,55 @@ bool Fuzzer::is_match(int status, size_t size) {
     return false;
 
   if (config_.auto_filter) {
-    if (dynamic_f_sizes.find(size) != dynamic_f_sizes.end())
+    if (dynamic_filters_.find(filter_key(status, size)) !=
+        dynamic_filters_.end())
       return false;
   }
 
   return true;
 }
 
-void Fuzzer::register_hit(const std::string &path, int status, size_t size) {
+std::string Fuzzer::label_hit(const std::string &path, size_t job) const {
+  std::vector<std::string_view> words(wordlists_.size());
+  std::string_view prefix;
+  resolve_job(job, words.data(), prefix);
+  std::string out = path + " [";
+  bool first = true;
+  for (size_t k : label_keywords_) {
+    if (words[k].data() == nullptr)
+      continue; // sniper: this keyword was not the one being fuzzed
+    if (!first)
+      out += ", ";
+    first = false;
+    for (char c : words[k]) {
+      if (c == '/')
+        out += "%2F"; // results are split into a tree at slashes
+      else
+        out += c;
+    }
+  }
+  return first ? path : out + "]";
+}
+
+void Fuzzer::register_hit(const std::string &raw_path, int status, size_t size,
+                          size_t job) {
   if (!is_match(status, size))
     return;
+
+  // Words that went into a header or the body are not visible in the path.
+  const bool labelled = job != kNoJob && !label_keywords_.empty();
+  const std::string label = labelled ? label_hit(raw_path, job) : std::string();
+  const std::string &path = labelled ? label : raw_path;
 
   results_trie.insert(path, status, size);
   hit_count_.fetch_add(1, std::memory_order_relaxed);
 
-  if (config_.recursion && (status == 301 || status == 302 || status == 403)) {
-    int current_depth = std::count(path.begin(), path.end(), '/');
+  if (config_.recursion && path_has_keyword_ &&
+      (status == 301 || status == 302 || status == 403)) {
+    int current_depth = std::count(raw_path.begin(), raw_path.end(), '/');
     if (current_depth <= config_.recursion_depth) {
       std::lock_guard<std::mutex> lock(queue_mutex);
-      discovered_dirs.push_back(path);
+      discovered_dirs.push_back(raw_path);
     }
   }
 
@@ -1005,182 +1090,317 @@ Fuzzer::parse_ranges(const std::string &input) {
   ankerl::unordered_dense::set<int> res;
   if (input.empty())
     return res;
+  auto number = [&](std::string_view t) {
+    int v = 0;
+    auto [end, ec] = std::from_chars(t.data(), t.data() + t.size(), v);
+    if (ec != std::errc() || end != t.data() + t.size() || v < 0)
+      throw std::runtime_error("Invalid number or range: " + input);
+    return v;
+  };
   std::stringstream ss(input);
   std::string token;
   while (std::getline(ss, token, ',')) {
+    token.erase(0, token.find_first_not_of(" \t"));
+    token.erase(token.find_last_not_of(" \t") + 1);
     size_t dash = token.find('-');
     if (dash != std::string::npos) {
-      int start = std::stoi(token.substr(0, dash));
-      int end = std::stoi(token.substr(dash + 1));
-      for (int i = start; i <= end; ++i)
-        res.insert(i);
+      int start = number(std::string_view(token).substr(0, dash));
+      int end = number(std::string_view(token).substr(dash + 1));
+      if (start > end)
+        throw std::runtime_error("Invalid number or range: " + input);
+      for (int64_t i = start; i <= end; ++i)
+        res.insert(static_cast<int>(i));
     } else {
-      res.insert(std::stoi(token));
+      res.insert(number(token));
     }
   }
   return res;
 }
 
-bool Fuzzer::probe_h2() {
-  try {
-    boost::asio::io_context ioc;
-    boost::asio::ssl::stream<tcp::socket> sock(ioc, *ssl_ctx_);
-    boost::asio::connect(sock.next_layer(), resolved_endpoints_);
-    SSL *ssl = sock.native_handle();
-    if (!sni_host_.empty())
-      SSL_set_tlsext_host_name(ssl, sni_host_.c_str());
-    static const unsigned char alpn[] = {2, 'h', '2', 8, 'h', 't', 't',
-                                         'p', '/', '1', '.', '1'};
-    SSL_set_alpn_protos(ssl, alpn, sizeof(alpn));
-    sock.handshake(boost::asio::ssl::stream_base::client);
+// Blocking connection used before a scan starts. Everything it does, from
+// connect to the last read, has to finish within --timeout seconds.
+class Fuzzer::ProbeConnection {
+public:
+  explicit ProbeConnection(Fuzzer &f)
+      : f_(f), sock_(ioc_), deadline_(std::chrono::steady_clock::now() +
+                                      std::chrono::seconds(f.config_.timeout)) {
+  }
+
+  bool open(bool offer_h2 = false) {
+    auto ec = run([&](auto done) {
+      boost::asio::async_connect(
+          sock_, f_.resolved_endpoints_,
+          [done](const boost::system::error_code &e, const tcp::endpoint &) {
+            done(e, 0);
+          });
+    });
+    if (ec)
+      return false;
+    if (!f_.config_.is_https)
+      return true;
+
+    tls_.emplace(sock_, *f_.ssl_ctx_);
+    SSL *ssl = tls_->native_handle();
+    if (!f_.sni_host_.empty())
+      SSL_set_tlsext_host_name(ssl, f_.sni_host_.c_str());
+    if (offer_h2) {
+      static const unsigned char alpn[] = {2,   'h', '2', 8,   'h', 't',
+                                           't', 'p', '/', '1', '.', '1'};
+      SSL_set_alpn_protos(ssl, alpn, sizeof(alpn));
+    }
+    ec = run([&](auto done) {
+      tls_->async_handshake(
+          boost::asio::ssl::stream_base::client,
+          [done](const boost::system::error_code &e) { done(e, 0); });
+    });
+    return !ec;
+  }
+
+  bool negotiated_h2() {
     const unsigned char *proto = nullptr;
     unsigned int len = 0;
-    SSL_get0_alpn_selected(ssl, &proto, &len);
+    SSL_get0_alpn_selected(tls_->native_handle(), &proto, &len);
     return len == 2 && std::memcmp(proto, "h2", 2) == 0;
-  } catch (...) {
-    return false;
   }
+
+  // Sends one request and reads the whole response. Sizes are counted the way
+  // the scan counts them, so they can be compared directly.
+  std::optional<ProbeResult> request(const std::string &req) {
+    auto ec = run([&](auto done) {
+      auto buf = boost::asio::buffer(req);
+      if (tls_)
+        boost::asio::async_write(*tls_, buf, done);
+      else
+        boost::asio::async_write(sock_, buf, done);
+    });
+    if (ec)
+      return std::nullopt;
+
+    ProbeResult res;
+    std::string head;
+    char buf[16384];
+    size_t header_len = 0;
+    size_t wire_body = 0; // body bytes including chunk framing
+    size_t body_size = 0; // body bytes proper
+    std::optional<size_t> length;
+    bool chunked = false;
+    phr_chunked_decoder decoder{};
+    decoder.consume_trailer = 1;
+
+    // Returns true once the body is complete.
+    auto take_body = [&](char *p, size_t n) {
+      if (length)
+        n = std::min(n, *length - body_size);
+      size_t decoded = n;
+      bool done = false;
+      if (chunked && n > 0) {
+        ssize_t r = phr_decode_chunked(&decoder, p, &decoded);
+        if (r == -1)
+          return true;
+        done = r >= 0;
+        n -= done ? static_cast<size_t>(r) : 0;
+      }
+      wire_body += n;
+      body_size += decoded;
+      if (res.body.size() < kMaxProbeBody)
+        res.body.append(p, std::min(decoded, kMaxProbeBody - res.body.size()));
+      return done || (length && body_size == *length);
+    };
+
+    for (bool complete = false; !complete;) {
+      size_t n = 0;
+      ec = run(
+          [&](auto done) {
+            if (tls_)
+              tls_->async_read_some(boost::asio::buffer(buf), done);
+            else
+              sock_.async_read_some(boost::asio::buffer(buf), done);
+          },
+          &n);
+      if (ec) {
+        // Only a body without a length may end with the connection.
+        const bool eof = ec == boost::asio::error::eof ||
+                         ec == boost::asio::ssl::error::stream_truncated;
+        if (header_len > 0 && eof && !length && !chunked)
+          break;
+        return std::nullopt;
+      }
+      if (header_len > 0) {
+        complete = take_body(buf, n);
+        continue;
+      }
+
+      head.append(buf, n);
+      for (;;) {
+        int minor = 0, status = 0;
+        const char *msg = nullptr;
+        size_t msg_len = 0;
+        phr_header headers[64];
+        size_t num_headers = 64;
+        int r = phr_parse_response(head.data(), head.size(), &minor, &status,
+                                   &msg, &msg_len, headers, &num_headers, 0);
+        if (r == -1 || (r == -2 && head.size() > 65536))
+          return std::nullopt;
+        if (r == -2)
+          break; // need more
+        if (status >= 100 && status < 200 && status != 101) {
+          head.erase(0, r);
+          continue;
+        }
+        header_len = r;
+        res.status = status;
+        for (size_t i = 0; i < num_headers; ++i) {
+          std::string_view name(headers[i].name, headers[i].name_len);
+          std::string_view value(headers[i].value, headers[i].value_len);
+          if (name.size() == 14 &&
+              strncasecmp(name.data(), "Content-Length", 14) == 0) {
+            size_t v = 0;
+            std::from_chars(value.data(), value.data() + value.size(), v);
+            length = v;
+          } else if (name.size() == 17 &&
+                     strncasecmp(name.data(), "Transfer-Encoding", 17) == 0) {
+            chunked = value.size() >= 7 &&
+                      strncasecmp(value.data(), "chunked", 7) == 0;
+          }
+        }
+        if (f_.is_head_ || status == 204 || status == 304) {
+          chunked = false;
+          length = 0;
+        } else if (chunked) {
+          length.reset();
+        }
+        complete = take_body(head.data() + header_len, head.size() - header_len);
+        break;
+      }
+    }
+
+    // HTTP/2 has no header bytes on the wire to count, so there the size is
+    // the body alone.
+    res.size = f_.config_.http2 ? body_size : header_len + wire_body;
+    return res;
+  }
+
+private:
+  static constexpr size_t kMaxProbeBody = 1 << 20;
+
+  Fuzzer &f_;
+  boost::asio::io_context ioc_;
+  tcp::socket sock_;
+  std::optional<boost::asio::ssl::stream<tcp::socket &>> tls_;
+  std::chrono::steady_clock::time_point deadline_;
+
+  // Runs one async operation to completion or until the deadline.
+  template <typename Start>
+  boost::system::error_code run(Start start, size_t *transferred = nullptr) {
+    boost::system::error_code result = boost::asio::error::timed_out;
+    bool finished = false;
+    start([&](const boost::system::error_code &ec, size_t n) {
+      finished = true;
+      result = ec;
+      if (transferred)
+        *transferred = n;
+    });
+    ioc_.restart();
+    ioc_.run_until(deadline_);
+    if (!finished) {
+      boost::system::error_code ignored;
+      sock_.close(ignored);
+      ioc_.restart();
+      ioc_.run(); // let the cancelled handler finish while `result` is alive
+      return boost::asio::error::timed_out;
+    }
+    return result;
+  }
+};
+
+bool Fuzzer::probe_h2() {
+  ProbeConnection conn(*this);
+  return conn.open(true) && conn.negotiated_h2();
+}
+
+std::optional<Fuzzer::ProbeResult>
+Fuzzer::probe(const std::string &path, const std::vector<std::string_view> &words,
+              bool with_body) {
+  // Same request line, headers and body as the scan itself. Anything that
+  // differs (a missing cookie, another Connection header) can change the
+  // response and with it the size the filter learns.
+  std::string req = head_prefix_ + path;
+  expand(tail_tmpl_, req, words.data(), {});
+  std::string body;
+  if (with_body)
+    expand(body_tmpl_, body, words.data(), {});
+  if (!body.empty())
+    req += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  req += "\r\n" + body;
+
+  ProbeConnection conn(*this);
+  if (!conn.open())
+    return std::nullopt;
+  return conn.request(req);
+}
+
+void Fuzzer::notice(const std::string &msg) {
+  if (config_.live_mode)
+    live_log(msg);
+  else
+    std::cout << msg << "\n";
 }
 
 void Fuzzer::run_auto_filter_sync(const std::string &base_dir,
                                   bool &skip_directory) {
   if (!config_.auto_filter)
     return;
-  try {
-    boost::asio::io_context sync_ioc;
-    tcp::resolver resolver(sync_ioc);
 
-    auto sync_connect_and_read = [&](const std::string &req,
-                                     std::string &out_resp) -> bool {
-      tcp::socket sock(sync_ioc);
-      boost::asio::connect(
-          sock, resolver.resolve(proxy_host_.empty() ? host_ : proxy_host_,
-                                 proxy_port_.empty() ? port_ : proxy_port_));
+  const std::vector<std::string_view> junk(wordlists_.size(),
+                                           "RANDOM_JUNK_1337_XYZ_ASDF");
 
-      char buf[8192];
-      size_t len = 0;
-      boost::system::error_code ec;
-
-      if (config_.is_https) {
-        boost::asio::ssl::stream<tcp::socket> ssl_sock(std::move(sock),
-                                                       *ssl_ctx_);
-        if (!sni_host_.empty())
-          SSL_set_tlsext_host_name(ssl_sock.native_handle(), sni_host_.c_str());
-        (void)ssl_sock.handshake(boost::asio::ssl::stream_base::client, ec);
-        if (ec)
-          return false;
-        boost::asio::write(ssl_sock, boost::asio::buffer(req), ec);
-        len = ssl_sock.read_some(boost::asio::buffer(buf), ec);
-      } else {
-        boost::asio::write(sock, boost::asio::buffer(req), ec);
-        len = sock.read_some(boost::asio::buffer(buf), ec);
-      }
-
-      if (len > 0) {
-        out_resp.assign(buf, len);
-        return true;
-      }
-      return false;
-    };
-
-    std::string dir_req = config_.method + " /" + base_dir + " HTTP/1.1\r\n" +
-                          "Host: " + host_ + "\r\n" +
-                          "Connection: keep-alive\r\n\r\n";
-
-    std::string resp;
-    if (sync_connect_and_read(dir_req, resp)) {
-      if (resp.find("Index of /") != std::string::npos ||
-          resp.find("<title>Index of") != std::string::npos) {
-        if (config_.live_mode) {
-          live_log("Directory listing at /" + base_dir +
-                   ": took its links, skipped fuzzing it");
-        } else {
-          std::cout << "=> Directory listing for /"
-                    << (base_dir.empty() ? "" : base_dir)
-                    << " (extracting links and skipping fuzzing)\n";
-        }
-        skip_directory = true;
-
-        size_t pos = 0;
-        while ((pos = resp.find("<a href=\"", pos)) != std::string::npos) {
-          pos += 9;
-          size_t end_pos = resp.find("\"", pos);
-          if (end_pos != std::string::npos) {
-            std::string link = resp.substr(pos, end_pos - pos);
-
-            if (link.find("?") == std::string::npos && link.find("/") != 0 &&
-                link.find("http") != 0 && link != "../" && link != "./" &&
-                !link.empty()) {
-
-              std::string full_path = "/" + base_dir + link;
-              bool is_dir = false;
-              if (full_path.back() == '/') {
-                full_path.pop_back();
-                is_dir = true;
-              }
-
-              register_hit(full_path, is_dir ? 301 : 200, 0);
-            }
-          }
-        }
-      }
+  // A directory index already lists what brute force would look for. That only
+  // helps when it is paths that are being fuzzed.
+  if (path_has_keyword_) {
+    auto res = probe("/" + base_dir, junk, false);
+    if (res && (res->body.find("Index of /") != std::string::npos ||
+                res->body.find("<title>Index of") != std::string::npos)) {
+      notice("Directory listing at /" + base_dir +
+             ": took its links, skipped fuzzing it");
+      skip_directory = true;
+      take_listing_links(base_dir, res->body);
+      return;
     }
+  }
 
-    if (!skip_directory) {
-      std::string random_path = "/" + base_dir + "RANDOM_JUNK_1337_XYZ_ASDF";
-      std::string req = config_.method + " " + random_path + " HTTP/1.1\r\n" +
-                        "Host: " + host_ + "\r\n" + "Connection: close\r\n\r\n";
+  std::string path;
+  expand(path_tmpl_c_, path, junk.data(), base_dir);
+  auto res = probe(path, junk, true);
+  if (!res) {
+    notice("Auto-filter: no usable answer from /" + base_dir + " within " +
+           std::to_string(config_.timeout) + " s, continuing without a filter");
+    return;
+  }
+  if (dynamic_filters_.insert(filter_key(res->status, res->size)).second) {
+    notice("Auto-filter: /" + base_dir + " answers unknown words with " +
+           std::to_string(res->status) + " (" + std::to_string(res->size) +
+           " bytes); hiding responses like that. Turn off with --dont-filter");
+  }
+}
 
-      if (sync_connect_and_read(req, resp)) {
-        int minor_version = 0, status = 0;
-        const char *msg = nullptr;
-        size_t msg_len = 0;
-        struct phr_header headers[32];
-        size_t num_headers = 32;
+void Fuzzer::take_listing_links(const std::string &base_dir,
+                                const std::string &html) {
+  size_t pos = 0;
+  while ((pos = html.find("<a href=\"", pos)) != std::string::npos) {
+    pos += 9;
+    size_t end_pos = html.find('"', pos);
+    if (end_pos == std::string::npos)
+      return;
+    std::string link = html.substr(pos, end_pos - pos);
+    if (link.empty() || link.find('?') != std::string::npos ||
+        link.find('/') == 0 || link.find("http") == 0 || link == "../" ||
+        link == "./")
+      continue;
 
-        int header_len = phr_parse_response(resp.c_str(), resp.length(),
-                                            &minor_version, &status, &msg,
-                                            &msg_len, headers, &num_headers, 0);
-        if (header_len > 0) {
-          size_t content_length = 0;
-          bool has_cl = false;
-          for (size_t i = 0; i < num_headers; ++i) {
-            if (headers[i].name_len == 14 &&
-                strncasecmp(headers[i].name, "Content-Length", 14) == 0) {
-              size_t cl = 0;
-              for (size_t j = 0; j < headers[i].value_len; ++j) {
-                if (headers[i].value[j] >= '0' && headers[i].value[j] <= '9')
-                  cl = cl * 10 + (headers[i].value[j] - '0');
-              }
-              content_length = cl;
-              has_cl = true;
-            }
-          }
-          // HTTP/2 has no header bytes on the wire to count, so there the
-          // size is the body alone. Keep the filter in the same unit.
-          size_t body_size =
-              has_cl ? content_length : resp.length() - header_len;
-          size_t total_size =
-              config_.http2 ? body_size : header_len + body_size;
-
-          std::lock_guard<std::mutex> lock(queue_mutex);
-          if (dynamic_f_sizes.find(total_size) == dynamic_f_sizes.end()) {
-            dynamic_f_sizes.insert(total_size);
-            if (config_.live_mode) {
-              live_log("Auto-filter: /" + base_dir + " answers unknown paths with " +
-                       std::to_string(status) + " (" + std::to_string(total_size) +
-                       " bytes); hiding responses of that size");
-            } else {
-              std::cout << status << "      " << config_.method
-                        << "        -l       -w      " << total_size
-                        << "c Auto-filtering found " << status
-                        << "-like response and created new filter; toggle off "
-                           "with --dont-filter\n";
-            }
-          }
-        }
-      }
-    }
-  } catch (...) {
+    std::string full_path = "/" + base_dir + link;
+    bool is_dir = full_path.back() == '/';
+    if (is_dir)
+      full_path.pop_back();
+    register_hit(full_path, is_dir ? 301 : 200, 0, kNoJob);
   }
 }

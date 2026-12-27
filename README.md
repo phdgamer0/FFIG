@@ -168,6 +168,9 @@ ffig -u http://target.example/FUZZ -w words.txt -p 16
 # two wordlists, every combination, with a header
 ffig -u https://target.example/USER/FILE -w users.txt:USER -w files.txt:FILE \
           -H "X-Forwarded-For: 127.0.0.1"
+
+# virtual hosts
+ffig -u https://target.example/ -w names.txt -H "Host: FUZZ.target.example"
 ```
 
 | Flag | Meaning |
@@ -179,7 +182,7 @@ ffig -u https://target.example/USER/FILE -w users.txt:USER -w files.txt:FILE \
 | `-p, --pipeline` | Requests per round trip on HTTP/1.1, or streams per connection with `--http2` |
 | `-2, --http2` | Use HTTP/2 |
 | `-X, --method` | HTTP method (default GET) |
-| `-H, --header` | Extra header; repeatable; may contain keywords |
+| `-H, --header` | Extra header; repeatable; may contain keywords; `Host` replaces the default one |
 | `-d, --data` | Request body; may contain keywords |
 | `-c, --match-code` | Status codes to report (default `200,204,301,302,307,401,403,405,500`) |
 | `-f, --filter-code` | Status codes to hide |
@@ -187,14 +190,22 @@ ffig -u https://target.example/USER/FILE -w users.txt:USER -w files.txt:FILE \
 | `-A, --dont-filter` | Turn off the automatic "this is what a 404 looks like here" filter |
 | `-R, --recursion` / `-D, --recursion-depth` | Fuzz inside discovered directories |
 | `-r, --redirect` | Follow redirects (same host only) |
-| `-M, --mutator` | Hash each word before sending (`md5`, `sha256`, ...) |
+| `-M, --mutator` | Transform each word before sending (`base64`, or a hash: `md5`, `sha256`, ...) |
 | `-x, --proxy` | HTTP proxy |
-| `-T, --timeout` | Seconds before a silent connection is dropped (default 10) |
+| `-T, --timeout` | Seconds allowed for connecting, for waiting on a response, and for reading one body (default 10) |
 | `-l, --live` | Print one JSON event per line (hits, progress, log) instead of text, for the desktop app |
 
-Two things worth knowing. Sizes are header plus body bytes on HTTP/1.1 and body bytes only on HTTP/2, because HTTP/2 headers are compressed and have no meaningful size. And when a directory turns out to have an index listing, FFIG reads the links out of it and skips brute-forcing that directory.
+A few things worth knowing. When a keyword is only in a header or the body, hits show the word after the path, as in `/ [admin]`. If a body is still arriving when the timeout is up, the hit is reported with the size the server announced, or with what had arrived if it announced none. Sizes are header plus body bytes on HTTP/1.1 and body bytes only on HTTP/2, because HTTP/2 headers are compressed and have no meaningful size. And when a directory turns out to have an index listing, FFIG reads the links out of it and skips brute-forcing that directory.
 
 Please read [SECURITY.md](SECURITY.md) before pointing this at anything. The short version: only scan what you are allowed to scan, TLS certificates are not verified, and do not combine `-p` with POST.
+
+## Tests
+
+```
+python3 tests/test_engine.py
+```
+
+These run the built `ffig` against small servers on localhost and need only Python. The HTTP/2 tests also need `nginx` and are skipped without it. CI runs them on every pull request, once more with AddressSanitizer and UndefinedBehaviorSanitizer (`cmake -DFFIG_SANITIZE=ON`).
 
 ## About Go
 

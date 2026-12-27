@@ -138,6 +138,10 @@ public:
       int kw;          // wordlist index that follows `lit`, or -1
     };
     std::vector<Seg> segs;
+    bool uses(int kw) const {
+      return std::any_of(segs.begin(), segs.end(),
+                         [kw](const Seg &s) { return s.kw == kw; });
+    }
   };
 
 public:
@@ -148,6 +152,19 @@ private:
 
 private:
   template <typename Stream> class H2SessionImpl;
+
+private:
+  class ProbeConnection;
+
+private:
+  struct ProbeResult {
+    int status = 0;
+    size_t size = 0;  // counted like the scan counts it
+    std::string body; // decoded, first megabyte
+  };
+
+private:
+  static constexpr size_t kNoJob = SIZE_MAX;
 
 private:
   Config config_;
@@ -168,7 +185,14 @@ private:
   ankerl::unordered_dense::set<int> f_sizes;
 
 private:
-  ankerl::unordered_dense::set<size_t> dynamic_f_sizes;
+  // Responses the auto-filter hides, as filter_key(status, size). Written only
+  // between waves, while no worker thread is running.
+  ankerl::unordered_dense::set<uint64_t> dynamic_filters_;
+
+private:
+  static uint64_t filter_key(int status, size_t size) {
+    return static_cast<uint64_t>(size) * 1000 + status;
+  }
 
 private:
   std::mutex queue_mutex;
@@ -234,7 +258,13 @@ private:
   std::vector<Template> header_tmpls_; // user headers, for HTTP/2
 
 private:
-  std::string h2_authority_; // host[:port] for the :authority header
+  Template h2_authority_; // host[:port] for the :authority header
+
+private:
+  bool path_has_keyword_ = false;
+
+private:
+  std::vector<size_t> label_keywords_; // keywords used outside the path only
 
 private:
   int h2_streams_ = 100; // concurrent streams per HTTP/2 connection
@@ -364,11 +394,20 @@ public:
 public:
   /*
    *@brief "Records a successful match outcome."
-   *@params "path (string), status (int), size (size_t)"
+   *@params "raw_path (string), status (int), size (size_t), job (size_t) the
+   * job index, or kNoJob"
    *@paragraph "Registers hits properly internally into tries."
    *@returns "void"
    */
-  void register_hit(const std::string &path, int status, size_t size);
+  void register_hit(const std::string &raw_path, int status, size_t size,
+                    size_t job);
+
+private:
+  /*
+   *@brief "Appends the words used in headers or the body to a path."
+   *@returns "std::string, for example '/ [admin]'"
+   */
+  std::string label_hit(const std::string &path, size_t job) const;
 
 public:
   /*
@@ -414,4 +453,25 @@ private:
    *@returns "void"
    */
   void run_auto_filter_sync(const std::string &base_dir, bool &skip_directory);
+
+private:
+  /*
+   *@brief "Sends one request built like the scan's own."
+   *@returns "The response, or nothing on an error or timeout"
+   */
+  std::optional<ProbeResult> probe(const std::string &path,
+                                   const std::vector<std::string_view> &words,
+                                   bool with_body);
+
+private:
+  /*
+   *@brief "Records the links of a directory index as hits."
+   */
+  void take_listing_links(const std::string &base_dir, const std::string &html);
+
+private:
+  /*
+   *@brief "Prints a message, or queues it as a log event in live mode."
+   */
+  void notice(const std::string &msg);
 };

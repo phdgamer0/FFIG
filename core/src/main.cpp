@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <charconv>
+#include <cstring>
 #include <fuzzer.hpp>
 #include <getopt.h>
 #include <iostream>
@@ -74,6 +76,19 @@
 void print_usage() {
   std::cerr << "Usage: ffig -u <url> -w <wordlist:KEYWORD> [options]\n";
   exit(1);
+}
+
+// Parses a whole number of at least `min`, or exits with a message.
+int parse_int(const char *flag, const char *text, int min) {
+  int value = 0;
+  const char *end = text + std::strlen(text);
+  auto [stop, ec] = std::from_chars(text, end, value);
+  if (ec != std::errc() || stop != end || value < min) {
+    std::cerr << "Error: " << flag << " needs a whole number of at least "
+              << min << ", got \"" << text << "\"\n";
+    exit(1);
+  }
+  return value;
 }
 
 // Helper to parse "-w dict.txt:KEYWORD"
@@ -170,10 +185,10 @@ int main(int argc, char *argv[]) {
       config.post_data = optarg;
       break;
     case 't':
-      config.threads = std::stoi(optarg);
+      config.threads = parse_int("--threads", optarg, 1);
       break;
     case 'T':
-      config.timeout = std::stoi(optarg);
+      config.timeout = parse_int("--timeout", optarg, 1);
       break;
     case 'M':
       config.mutator = optarg;
@@ -203,13 +218,13 @@ int main(int argc, char *argv[]) {
       config.recursion = true;
       break;
     case 'D':
-      config.recursion_depth = std::stoi(optarg);
+      config.recursion_depth = parse_int("--recursion-depth", optarg, 0);
       break;
     case 'A':
       config.auto_filter = false;
       break;
     case 'p':
-      config.pipeline = std::clamp(std::stoi(optarg), 1, 256);
+      config.pipeline = std::min(parse_int("--pipeline", optarg, 1), 256);
       break;
     case '2':
       config.http2 = true;
