@@ -30,7 +30,7 @@ case $ID in
     opensuse*)
         zypper -n --gpg-auto-import-keys refresh
         zypper -n install --no-recommends --force-resolution cmake make gcc-c++ git curl pkgconf python3 nginx openssl \
-            xorg-x11-server-Xvfb xauth libboost_headers-devel libopenssl-devel libnghttp2-devel \
+            xorg-x11-server-Xvfb xvfb-run xauth libboost_headers-devel libopenssl-devel libnghttp2-devel \
             'pkgconfig(webkit2gtk-4.1)' findutils diffutils which tar gzip
         ;;
     arch)

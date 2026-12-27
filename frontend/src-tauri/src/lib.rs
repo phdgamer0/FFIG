@@ -192,20 +192,51 @@ async fn uninstall_app(app: tauri::AppHandle, settings_too: bool) -> Result<(), 
     Ok(())
 }
 
+/// The child processes that have not ended.
+#[cfg(unix)]
+fn children() -> Vec<i32> {
+    let me = std::process::id().to_string();
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    procs
+        .flatten()
+        .filter_map(|p| {
+            let pid = p.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(p.path().join("stat")).ok()?;
+            // "pid (name) state parent ...", and a name can hold anything.
+            let mut rest = stat.rsplit_once(')')?.1.split_whitespace();
+            (rest.next()? != "Z" && rest.next()? == me).then_some(pid)
+        })
+        .collect()
+}
+
 fn forget_settings(app: &tauri::AppHandle) {
+    // The webview's processes save things once this one is gone, which would
+    // bring the directory back.
+    #[cfg(unix)]
+    for _ in 0..50 {
+        let left = children();
+        if left.is_empty() {
+            break;
+        }
+        for pid in left {
+            const SIGKILL: i32 = 9;
+            // SAFETY: a child's pid stays its own until this process reaps it.
+            unsafe { kill(pid, SIGKILL) };
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let path = app.path();
-    let dirs = [
+    for dir in [
         path.app_data_dir(),
         path.app_config_dir(),
         path.app_cache_dir(),
-    ];
-    // The webview's own processes end a little later than the window, and may
-    // write something until then.
-    for _ in 0..10 {
-        for dir in dirs.iter().flatten() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
